@@ -208,35 +208,57 @@ function ConvertTo-CertWrappedLines {
 
 function Format-CertModuleList {
     # The module list as the menu shows it (List modules, and the picker in
-    # Start a scenario): per module a header line (number, id, version,
-    # category, difficulty), then the summary and any problems on their own
-    # lines, indented 6 and word-wrapped to -Width. Column widths come from
-    # the longest value in the list. Returns @{ Text; IsProblem } objects and
-    # writes nothing, so the caller chooses the colours.
+    # Start a scenario), as a table: per module a Row with the lead (number,
+    # or two spaces), MODULE, VERSION, CATEGORY and DIFF, then the summary in
+    # its own last column. Columns are as wide as their longest value or
+    # heading word, 2 spaces apart. The summary and any problems wrap inside
+    # the summary column (a hanging indent), so nothing is printed under the
+    # other columns; lines are at most Width - 1, so none fills the last
+    # column of the window. When that column would be under 30 characters,
+    # the summary and problems go on their own lines instead, indented 6 (and
+    # the heading has no SUMMARY). -Heading adds a heading row first; a Blank
+    # line separates modules. Returns @{ Text; Kind; IsProblem; SummaryAt }
+    # objects (Kind: Heading, Row, Summary, Problem, Blank; SummaryAt: where
+    # a Row's summary text starts, or -1) and writes nothing, so the caller
+    # chooses the colours.
     [CmdletBinding()]
-    param([Parameter(Mandatory)] [AllowEmptyCollection()] $Modules, [int] $Width = 120, [switch] $Numbered)
+    param([Parameter(Mandatory)] [AllowEmptyCollection()] $Modules, [int] $Width = 120, [switch] $Numbered, [switch] $Heading)
     $list = @($Modules | Where-Object { $_ })
     if (-not $list.Count) { return }
-    $indent = 6
+    $indent = 6; $gap = '  '; $minSummary = 30
+    $line = { param($Text, $Kind, $At = -1) [pscustomobject]@{ Text = $Text -replace '\s+$', ''; Kind = $Kind; IsProblem = ($Kind -eq 'Problem'); SummaryAt = $At } }
     $names = @($list | ForEach-Object { if ($_.Source -and $_.Source -ne 'cert') { "$($_.Id) (from $($_.Source))" } else { [string] $_.Id } })
-    $wName = ($names | Measure-Object -Property Length -Maximum).Maximum
-    $wVer  = (@($list | ForEach-Object { ([string] $_.Version).Length }) | Measure-Object -Maximum).Maximum
-    $wCat  = (@($list | ForEach-Object { ([string] $_.Category).Length }) | Measure-Object -Maximum).Maximum
+    $diffs = @($list | ForEach-Object { if ([int] $_.Difficulty -gt 0) { [string] $_.Difficulty } else { '?' } })
+    $widest = { param($Values, $Word) [math]::Max($Word.Length, [int] (@($Values | ForEach-Object { ([string] $_).Length }) | Measure-Object -Maximum).Maximum) }
+    $wName = & $widest $names 'MODULE'
+    $wVer  = & $widest @($list.Version) 'VERSION'
+    $wCat  = & $widest @($list.Category) 'CATEGORY'
+    $wDiff = & $widest $diffs 'DIFF'
     $wNum  = ([string] $list.Count).Length
+    # Numbered: the number ends at column 5, so the ids line up under MODULE.
+    $leadOf = { param($i) if ($Numbered) { (' ' * [math]::Max(0, $indent - 2 - $wNum)) + ([string] ($i + 1)).PadLeft($wNum) + '. ' } else { '  ' } }
+    $leadLen = (& $leadOf ($list.Count - 1)).Length
+    $columns = { param($lead, $n, $v, $c, $d) $lead + $n.PadRight($wName) + $gap + $v.PadRight($wVer) + $gap + $c.PadRight($wCat) + $gap + $d.PadRight($wDiff) + $gap }
+    $sumCol = (& $columns (' ' * $leadLen) '' '' '' '').Length
+    $wide = ($Width - 1 - $sumCol) -ge $minSummary
+    $at = if ($wide) { $sumCol } else { $indent }
+    $wrapTo = $Width - 1 - $at
+    if ($Heading) {
+        $h = & $columns (' ' * $leadLen) 'MODULE' 'VERSION' 'CATEGORY' 'DIFF'
+        if ($wide) { & $line ($h + 'SUMMARY') 'Heading' $sumCol } else { & $line $h 'Heading' }
+    }
     for ($i = 0; $i -lt $list.Count; $i++) {
         $m = $list[$i]
-        # Numbered: the number ends at column 5, so the id lines up over the summary.
-        $lead = if ($Numbered) { (' ' * [math]::Max(0, $indent - 2 - $wNum)) + ([string] ($i + 1)).PadLeft($wNum) + '. ' } else { '  ' }
-        $diff = if ([int] $m.Difficulty -gt 0) { "difficulty $($m.Difficulty)" } else { 'difficulty ?' }
-        $text = $lead + $names[$i].PadRight($wName) + '  ' + ([string] $m.Version).PadRight($wVer) + '  ' + ([string] $m.Category).PadRight($wCat) + '  ' + $diff
-        [pscustomobject]@{ Text = $text -replace '\s+$', ''; IsProblem = $false }
-        foreach ($l in ConvertTo-CertWrappedLines -Text ([string] $m.Summary) -Width ($Width - $indent)) {
-            [pscustomobject]@{ Text = (' ' * $indent) + $l; IsProblem = $false }
-        }
+        if ($i) { & $line '' 'Blank' }
+        $row = & $columns (& $leadOf $i).PadLeft($leadLen) $names[$i] ([string] $m.Version) ([string] $m.Category) $diffs[$i]
+        $summary = @(ConvertTo-CertWrappedLines -Text ([string] $m.Summary) -Width $wrapTo)
+        if ($wide -and $summary.Count) {
+            & $line ($row + $summary[0]) 'Row' $sumCol
+            $summary = @($summary | Select-Object -Skip 1)
+        } else { & $line $row 'Row' }
+        foreach ($l in $summary) { & $line ((' ' * $at) + $l) 'Summary' }
         foreach ($p in @($m.Problems | Where-Object { $_ })) {
-            foreach ($l in ConvertTo-CertWrappedLines -Text "problem: $p" -Width ($Width - $indent)) {
-                [pscustomobject]@{ Text = (' ' * $indent) + $l; IsProblem = $true }
-            }
+            foreach ($l in ConvertTo-CertWrappedLines -Text "problem: $p" -Width $wrapTo) { & $line ((' ' * $at) + $l) 'Problem' }
         }
     }
 }

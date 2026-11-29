@@ -193,23 +193,44 @@ $nested = @(Test-CertManifest -Manifest (Read-CertYaml (Join-Path $broken 'modul
 Assert 'one of several arguments wrapped as (, $x) is a problem; a lone one is not' { $nested.Count -eq 2 -and @($nested -like 'break.ps1: line 2:*').Count -eq 2 }
 
 Write-Host 'Module list (menu)'
-$words = { param($s) @($s -split '\s+' | Where-Object { $_ }) }
-$list80 = @(Format-CertModuleList -Modules $mods -Width 80)
-Assert 'width 80: no line of the built-in list is longer than 80' { $list80.Count -gt $mods.Count -and @($list80 | Where-Object { $_.Text.Length -gt 80 }).Count -eq 0 }
-Assert 'built-in modules: no cert/ prefix, one header per module' { @($list80 | Where-Object Text -like '*cert/*').Count -eq 0 -and @($list80 | Where-Object { $_.Text -match '^  \S' }).Count -eq $mods.Count }
-Assert 'every summary is shown whole, indented 6' { $all = ($list80 | Where-Object { $_.Text -match '^      \S' } | ForEach-Object { $_.Text.Trim() }) -join ' '; @($mods | Where-Object { $all -notlike "*$(@(& $words $_.Summary) -join ' ')*" }).Count -eq 0 }
+$words = { param($s) @($s -split '\s+' | Where-Object { $_ }) -join ' ' }
+$joined = { param($rows) (@($rows | ForEach-Object { if ($_.Kind -eq 'Row') { $_.Text.Substring($_.SummaryAt) } else { $_.Text.Trim() } }) -join ' ') }
+# Width 120, built-in modules: the summary in its own column.
+$l120 = @(Format-CertModuleList -Modules $mods -Width 120 -Heading)
+$col = $l120[0].SummaryAt
+Assert 'width 120: no line is longer than 119' { $l120.Count -gt $mods.Count -and @($l120 | Where-Object { $_.Text.Length -gt 119 }).Count -eq 0 }
+Assert 'width 120: one Heading, first, ending in SUMMARY' { @($l120 | Where-Object Kind -eq 'Heading').Count -eq 1 -and $l120[0].Kind -eq 'Heading' -and $l120[0].Text -match '^  MODULE\s+VERSION\s+CATEGORY\s+DIFF\s+SUMMARY$' -and $l120[0].Text.IndexOf('SUMMARY') -eq $col }
+Assert 'width 120: one Row per module, no cert/ prefix' { @($l120 | Where-Object Kind -eq 'Row').Count -eq $mods.Count -and @($l120 | Where-Object Text -like '*cert/*').Count -eq 0 }
+Assert 'width 120: every Row has its summary starting at the SUMMARY column' { @($l120 | Where-Object { $_.Kind -eq 'Row' -and ($_.SummaryAt -ne $col -or $_.Text[$col - 1] -ne ' ' -or $_.Text[$col] -eq ' ') }).Count -eq 0 }
+Assert 'width 120: Summary and Problem lines have only spaces before the SUMMARY column' { @($l120 | Where-Object { $_.Kind -in 'Summary', 'Problem' -and ($_.Text.Length -le $col -or $_.Text.Substring(0, $col).Trim() -or $_.Text[$col] -eq ' ') }).Count -eq 0 }
+Assert 'width 120: every summary is shown whole' {
+    $all = @($l120 | Where-Object Kind -ne 'Heading')
+    $groups = @(); $cur = @(); foreach ($l in $all) { if ($l.Kind -eq 'Blank') { $groups += , $cur; $cur = @() } else { $cur += $l } }; $groups += , $cur
+    $groups.Count -eq $mods.Count -and @(for ($k = 0; $k -lt $mods.Count; $k++) { if ((& $joined $groups[$k]) -ne (& $words $mods[$k].Summary)) { $k } }).Count -eq 0
+}
+Assert 'width 120: a Blank between modules, none at the end' { @($l120 | Where-Object Kind -eq 'Blank').Count -eq ($mods.Count - 1) -and $l120[-1].Kind -ne 'Blank' -and @(for ($k = 1; $k -lt $l120.Count; $k++) { if ($l120[$k].Kind -eq 'Row' -and $l120[$k - 1].Kind -notin 'Blank', 'Heading') { $k } }).Count -eq 0 }
+Assert 'without -Heading: no Heading line' { @(Format-CertModuleList -Modules $mods -Width 120 | Where-Object Kind -eq 'Heading').Count -eq 0 }
+# Width 80: too narrow for a summary column, so the stacked layout.
+$list80 = @(Format-CertModuleList -Modules $mods -Width 80 -Heading)
+Assert 'width 80: the stacked layout, no line longer than 79' { @($list80 | Where-Object { $_.Text.Length -gt 79 }).Count -eq 0 -and $list80[0].Text -notlike '*SUMMARY*' -and @($list80 | Where-Object { $_.Kind -eq 'Summary' -and $_.Text -notmatch '^      \S' }).Count -eq 0 -and @($list80 | Where-Object { $_.Kind -eq 'Row' -and $_.Text -notmatch '^  \S.*\s\d$' }).Count -eq 0 }
+Assert 'width 80: every summary is shown whole, indented 6' { $all = ($list80 | Where-Object Kind -eq 'Summary' | ForEach-Object { $_.Text.Trim() }) -join ' '; @($mods | Where-Object { $all -notlike "*$(& $words $_.Summary)*" }).Count -eq 0 }
 $long = ('word ' * 19) + 'final'   # 100 characters
 $one = [pscustomobject]@{ Id = 'long-summary'; Version = '1.0.0'; Category = 'Other'; Difficulty = 2; Summary = $long; Source = 'extra'; Problems = @() }
 $ll = @(Format-CertModuleList -Modules @($one) -Width 40)
-Assert 'a 100-character summary wraps at a space and loses no words' { $long.Length -eq 100 -and $ll.Count -ge 4 -and @($ll[1..($ll.Count - 1)] | Where-Object { $_.Text.Length -gt 40 -or $_.Text -notmatch '^      \S.*\S$' }).Count -eq 0 -and ((@($ll[1..($ll.Count - 1)].Text | ForEach-Object { $_.Trim() }) -join ' ') -eq $long) }
-Assert 'a module from another source shows (from <source>)' { $ll[0].Text -like '  long-summary (from extra)  1.0.0  Other  difficulty 2' }
+Assert 'a 100-character summary wraps at a space and loses no words' { $long.Length -eq 100 -and $ll.Count -ge 4 -and @($ll[1..($ll.Count - 1)] | Where-Object { $_.Kind -ne 'Summary' -or $_.Text.Length -gt 39 -or $_.Text -notmatch '^      \S.*\S$' }).Count -eq 0 -and ((@($ll[1..($ll.Count - 1)].Text | ForEach-Object { $_.Trim() }) -join ' ') -eq $long) }
+Assert 'a module from another source shows (from <source>)' { $ll[0].Kind -eq 'Row' -and $ll[0].Text -eq '  long-summary (from extra)  1.0.0    Other     2' }
+$lw = @(Format-CertModuleList -Modules @($one) -Width 120)
+Assert 'wide: a long summary wraps inside its column and loses no words' { $c = $lw[0].SummaryAt; $c -gt 0 -and $lw.Count -ge 2 -and @($lw | Where-Object { $_.Text.Length -gt 119 }).Count -eq 0 -and @($lw[1..($lw.Count - 1)] | Where-Object { $_.Kind -ne 'Summary' -or $_.Text.Substring(0, $c).Trim() }).Count -eq 0 -and (& $joined $lw) -eq $long }
 $sick = [pscustomobject]@{ Id = 'sick'; Version = '?'; Category = ''; Difficulty = 0; Summary = ''; Source = 'cert'; Problems = @('category ''Weather'': one of ActiveDirectory, DNS, GroupPolicy, Replication, Time, Identity, Other', 'difficulty: 1 to 5') }
 $sl = @(Format-CertModuleList -Modules @($sick) -Width 60)
-Assert 'a module with problems lists them, wrapped and marked' { $p = @($sl | Where-Object IsProblem); $p.Count -ge 3 -and @($p | Where-Object { $_.Text -like '      problem: *' }).Count -eq 2 -and @($p | Where-Object { $_.Text.Length -gt 60 }).Count -eq 0 -and -not $sl[0].IsProblem -and $sl[0].Text -like '*difficulty ?' }
+Assert 'a module with problems lists them, wrapped and marked' { $p = @($sl | Where-Object IsProblem); $p.Count -ge 3 -and @($p | Where-Object Kind -ne 'Problem').Count -eq 0 -and @($p | Where-Object { $_.Text -like '      problem: *' }).Count -eq 2 -and @($p | Where-Object { $_.Text.Length -gt 59 }).Count -eq 0 -and -not $sl[0].IsProblem -and $sl[0].Kind -eq 'Row' -and $sl[0].Text -match '\s\?$' }
+$sw = @(Format-CertModuleList -Modules @($mods[0], $sick) -Width 120)
+Assert 'wide: problems wrap in the summary column' { $c = $sw[0].SummaryAt; $p = @($sw | Where-Object Kind -eq 'Problem'); $p.Count -ge 2 -and @($p | Where-Object { $_.Text.Length -gt 119 -or $_.Text.Substring(0, $c).Trim() }).Count -eq 0 -and @($p | Where-Object { $_.Text.Substring($c) -like 'problem: *' }).Count -eq 2 }
 $many = @(1..12 | ForEach-Object { [pscustomobject]@{ Id = "m$_"; Version = '1.0.0'; Category = 'DNS'; Difficulty = 1; Summary = "Module $_"; Source = 'cert'; Problems = @() } })
-$nl = @(Format-CertModuleList -Modules $many -Width 80 -Numbered | Where-Object { $_.Text -match '^\s*\d+\. ' })
-Assert 'numbered: 1..n in order, each against its own module, ids lined up over the summary' { $nl.Count -eq 12 -and @(for ($k = 0; $k -lt 12; $k++) { if ($nl[$k].Text -notmatch "^\s*$($k + 1)\. m$($k + 1)\s") { $k } }).Count -eq 0 -and @($nl | Where-Object { $_.Text.IndexOf('m') -ne 6 }).Count -eq 0 }
-Assert 'nothing to list, nothing returned' { @(Format-CertModuleList -Modules @() -Width 80).Count -eq 0 }
+$nall = @(Format-CertModuleList -Modules $many -Width 120 -Numbered -Heading)
+$nl = @($nall | Where-Object Kind -eq 'Row')
+Assert 'numbered: 1..n in order, each against its own module, ids lined up under MODULE' { $mc = $nall[0].Text.IndexOf('MODULE'); $nl.Count -eq 12 -and $mc -eq 6 -and @(for ($k = 0; $k -lt 12; $k++) { if ($nl[$k].Text -notmatch "^\s*$($k + 1)\. m$($k + 1)\s") { $k } }).Count -eq 0 -and @($nl | Where-Object { $_.Text.IndexOf('m') -ne $mc }).Count -eq 0 }
+Assert 'nothing to list, nothing returned' { @(Format-CertModuleList -Modules @() -Width 80 -Heading).Count -eq 0 }
 
 Write-Host 'Options and fixtures'
 Assert 'existing modules are scenarios with no options' { @($mods | Where-Object { $_.Id -ne 'password-pool' -and ($_.Kind -ne 'scenario' -or @($_.Manifest.options | Where-Object { $_ }).Count) }).Count -eq 0 }
