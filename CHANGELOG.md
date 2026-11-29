@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.2 (Nov 2026): module list easier to scan
+
+- **List modules** and the picker in **Start a scenario**
+  ([cert#2](https://github.com/MidCoast-Labs/cert/issues/2)) are now a
+  table: a heading row (`MODULE  VERSION  CATEGORY  DIFF  SUMMARY`), one row
+  per module, and a blank line between modules. Summaries now wrap inside
+  their own column (a hanging indent), so wrapped text no longer runs under
+  the module, version and category columns. DIFF is the bare number (or
+  `?`). Lines stop one column short of the window's edge.
+- When the window is too narrow for a summary column of 30 characters
+  (below about 94 columns for List modules, about 98 for the picker), the
+  summary and any problems go on their own lines under the module, indented
+  6, as in 0.5.0, and the heading row has no `SUMMARY`.
+- Colours: the heading row is Cyan, the module columns White, the summary
+  Gray; problems stay Red. List modules starts with `Modules: n valid, m
+  with problems`. The picker's numbers are unchanged.
+- `Format-CertModuleList` takes `-Heading` and returns each line's `Kind`
+  (`Heading`, `Row`, `Summary`, `Problem`, `Blank`); `IsProblem` stays.
+- No module changes: every module's `requires.cert` is still met.
+
 ## 0.5.1 (Nov 2026): reads the lab's site folder
 
 - **CERT reads the lab's site folder (LAB-261128-00); the old `inventory/`

@@ -8,7 +8,7 @@
 # Requires: powershell-yaml, Microsoft.PowerShell.SecretManagement and the lab's
 # KeePass vault (both already on every MGMT), git on PATH.
 
-$script:CertVersion = '0.5.1'
+$script:CertVersion = '0.5.2'
 $script:CertRoot    = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 # The lab release CERT was written against: the lab's compatibility number
 # (lab.yaml version). Another minor is allowed with a warning; another major is refused.

@@ -52,16 +52,28 @@ function Get-ConsoleWidth {
     if ($w -gt 0) { $w } else { 120 }
 }
 
-function Write-CertModuleList($Modules, [switch] $Numbered) {
-    foreach ($l in Format-CertModuleList -Modules $Modules -Width (Get-ConsoleWidth) -Numbered:$Numbered) {
-        if ($l.IsProblem) { Write-Host $l.Text -ForegroundColor Red } else { Write-Host $l.Text }
+function Write-CertModuleList($Modules, [switch] $Numbered, [switch] $Heading) {
+    # Heading Cyan, a row's module columns White and its summary Gray, problems Red.
+    foreach ($l in Format-CertModuleList -Modules $Modules -Width (Get-ConsoleWidth) -Numbered:$Numbered -Heading:$Heading) {
+        switch ($l.Kind) {
+            'Heading' { Write-Host $l.Text -ForegroundColor Cyan }
+            'Row' {
+                if ($l.SummaryAt -ge 0 -and $l.SummaryAt -lt $l.Text.Length) {
+                    Write-Host $l.Text.Substring(0, $l.SummaryAt) -ForegroundColor White -NoNewline
+                    Write-Host $l.Text.Substring($l.SummaryAt) -ForegroundColor Gray
+                } else { Write-Host $l.Text -ForegroundColor White }
+            }
+            'Summary' { Write-Host $l.Text -ForegroundColor Gray }
+            'Problem' { Write-Host $l.Text -ForegroundColor Red }
+            default { Write-Host '' }
+        }
     }
 }
 
 function Select-CertModule($Modules, [string] $Prompt = 'Module number') {
     $valid = @($Modules | Where-Object Valid)
     if (-not $valid) { Write-Warning 'No valid modules. Update modules, or see List for problems.'; return $null }
-    Write-CertModuleList $valid -Numbered
+    Write-CertModuleList $valid -Numbered -Heading
     $n = Read-Choice $Prompt
     if ($n -match '^\d+$' -and [int] $n -ge 1 -and [int] $n -le $valid.Count) { return $valid[[int] $n - 1] }
     $null
@@ -238,7 +250,12 @@ function Invoke-MainMenu($Config, $Lab, $Modules) {
     Write-Host '  R. Reload    Q. Quit'
     switch (Read-Choice 'Choice') {
         '1' { if (Invoke-UpdateMenu $Config) { return 'reimport' } }
-        '2' { Write-CertModuleList $Modules }
+        '2' {
+            Write-Host ''
+            Write-Host "Modules: $(@($Modules | Where-Object Valid).Count) valid, $(@($Modules | Where-Object { -not $_.Valid }).Count) with problems"
+            Write-Host ''
+            Write-CertModuleList $Modules -Heading
+        }
         '3' {
             $m = Select-CertModule $Modules
             if ($m) {
