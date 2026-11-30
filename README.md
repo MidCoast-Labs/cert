@@ -28,7 +28,7 @@ It's built for running a lab the way you'd handle a customer environment:
 
 ```text
 pre-flight -> snapshot -> open access for the fixer -> engagement account -> break
-   -> check the break took -> hand over (clock starts) -> fixer works -> check the repair
+   -> check the break took -> hand over -> fixer works -> check the repair
    -> revert to the snapshot
 ```
 
@@ -59,9 +59,11 @@ pre-flight -> snapshot -> open access for the fixer -> engagement account -> bre
    took, by looking for the lab validation failures and the module's own
    check failures that the module said would appear.
 6. **Hand over.** The owner shows the briefing and the account (menu:
-   *Show the handover*) and starts the clock.
+   *Show the handover*). There's no timer: what matters is whether the repair
+   works, not how fast it was.
    - During the work, the owner can record milestones such as "cause
-     identified", and notes.
+     identified", and notes. Each is timestamped in the timeline, so the
+     report keeps when things happened and in what order.
    - When the fixer says it's fixed, *Check the repair* runs the lab's own
      validation plus the module's checks. Any Critical or High failure means
      not fixed yet.
@@ -91,7 +93,7 @@ Enter doesn't count as no. `q` goes back to the previous menu with nothing
 done. Number and text prompts show their default; Enter takes it.
 
 Each run has a record and a report (`report.md`) in `C:\MidCoastLab\cert-runs\<run id>\`:
-the module and version, the timeline, time to cause, time to repair, and the
+the module and version, the timeline (every event timestamped, in order), and the
 result of every check. The report includes the module's reference solution
 once the run is reverted.
 
@@ -181,7 +183,6 @@ two menus.
 
 **A run open:**
 - show the handover
-- start the clock
 - check the break took
 - record "cause identified", or add a note
 - check the repair

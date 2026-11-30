@@ -1,16 +1,12 @@
 # Cert.Report: the run's report, report.md next to run.json.
 
 function Get-CertRunSummary {
-    # The numbers a report leads with: time to cause, time to repair, checks.
+    # What a report leads with: repair checks and whether it was repaired. No
+    # timings: when things happened is in the timeline, not how long they took.
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Run)
-    $handed = Get-CertRunEventTime -Run $Run -Event 'handed over'
-    $cause  = Get-CertRunEventTime -Run $Run -Event 'cause identified'
-    $fixed  = Get-CertRunEventTime -Run $Run -Event 'repaired'
+    $fixed = Get-CertRunEventTime -Run $Run -Event 'repaired'
     [pscustomobject]@{
-        HandedOver    = $handed
-        TimeToCause   = if ($handed -and $cause) { Format-CertDuration ($cause - $handed) } else { $null }
-        TimeToRepair  = if ($handed -and $fixed) { Format-CertDuration ($fixed - $handed) } else { $null }
         CheckAttempts = @($Run.checks).Count
         Repaired      = [bool] $fixed
     }
@@ -22,7 +18,7 @@ function Write-CertReport {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Config, [Parameter(Mandatory)] $Run, [switch] $IncludeSolution)
     $s = Get-CertRunSummary -Run $Run
-    # A fixture has no clock, cause or repair: its report shows what was read back.
+    # A fixture has no cause or repair: its report shows what was read back.
     $fixture = (Get-CertModuleKind $Run.module) -eq 'fixture'
     $L = [Collections.Generic.List[string]]::new()
     $L.Add("# CERT run $($Run.id): $($Run.module.name)")
@@ -38,8 +34,6 @@ function Write-CertReport {
     if ($Run.PSObject.Properties['options'] -and @($Run.options.PSObject.Properties).Count) { $L.Add("| Options | $(if ($Run.blind) { 'hidden (blind run)' } else { (Format-CertOptions $Run.options) -replace '\|', '/' }) |") }
     if ($fixture) { $L.Add("| Read-backs | $($s.CheckAttempts) |") }
     else {
-        $L.Add("| Time to cause | $(if ($s.TimeToCause) { $s.TimeToCause } else { 'not recorded' }) |")
-        $L.Add("| Time to repair | $(if ($s.TimeToRepair) { $s.TimeToRepair } elseif ($s.HandedOver) { 'not repaired' } else { 'not handed over' }) |")
         $L.Add("| Repair checks | $($s.CheckAttempts) |")
     }
     $L.Add('')

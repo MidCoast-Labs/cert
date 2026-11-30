@@ -11,7 +11,7 @@
 #
 # kind: scenario (the default) is a break/fix module. kind: fixture builds
 # something in the lab to be looked at, not repaired: its verify.ps1 should
-# pass right after the build, and there's no clock, cause or repair.
+# pass right after the build, and there's no cause or repair.
 
 $script:Kinds       = @('scenario', 'fixture')
 $script:OptionTypes = @('int', 'bool', 'string')

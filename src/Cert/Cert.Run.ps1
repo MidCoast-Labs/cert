@@ -1,6 +1,7 @@
 # Cert.Run: one scenario run, from snapshot to revert.
 #
-#   Prepared -> Snapshotted -> Broken -> InProgress -> (Repaired) -> Reverted
+#   Prepared -> Snapshotted -> Broken -> (Repaired) -> Reverted
+#   (a run from before CERT 0.7 may also have passed through InProgress)
 #   (a fixture: Prepared -> Snapshotted -> Built -> Reverted)
 #   (a fixture run without a snapshot: Prepared -> Built -> Reverted)
 #
@@ -975,16 +976,6 @@ function Test-CertBreak {
     $missing.Count -eq 0
 }
 
-function Start-CertClock {
-    # The impacted owner has handed over to the fixer.
-    [CmdletBinding()]
-    param([Parameter(Mandatory)] $Config, [Parameter(Mandatory)] $Run, [string] $Fixer)
-    if ((Get-CertModuleKind $Run.module) -eq 'fixture') { throw "Run $($Run.id) is a fixture: there's no clock to start." }
-    if ($Run.state -notin 'Broken', 'InProgress') { throw "Run $($Run.id) is $($Run.state); the clock starts after the break." }
-    $Run.state = 'InProgress'
-    Add-CertRunEvent -Config $Config -Run $Run -Event 'handed over' -Detail $(if ($Fixer) { "to $Fixer" } else { $null })
-}
-
 function Add-CertRunNote {
     # Milestones (cause identified, ...) or free notes, timestamped.
     [CmdletBinding()]
@@ -1018,9 +1009,7 @@ function Test-CertRepair {
     $Run.checks = @($Run.checks) + [pscustomobject]@{ at = (Get-Date).ToUniversalTime().ToString('o'); passed = $ok; results = $results }
     if ($ok) {
         $Run.state = 'Repaired'
-        $start = Get-CertRunEventTime -Run $Run -Event 'handed over'
-        $took = if ($start) { ' after ' + (Format-CertDuration ((Get-Date).ToUniversalTime() - $start)) } else { '' }
-        Add-CertRunEvent -Config $Config -Run $Run -Event 'repaired' -Detail "check passed$took"
+        Add-CertRunEvent -Config $Config -Run $Run -Event 'repaired' -Detail 'check passed'
     } else {
         Add-CertRunEvent -Config $Config -Run $Run -Event 'check failed' -Detail "$($blocking.Count) blocking: $(@($blocking | Select-Object -First 6 | ForEach-Object { "$($_.id)@$($_.on)" }) -join ', ')"
     }
