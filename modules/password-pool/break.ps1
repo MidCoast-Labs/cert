@@ -16,7 +16,14 @@
       6. the expired users into the Expired group: their PSO's tiny maximum
          age ages their password out
       7. bad-password binds until each planned user is locked out
-    The Default Domain Policy is never touched. The revert is the cleanup.
+    The Default Domain Policy is never touched.
+
+    Everything it creates is flagged: adminDescription = "CERT password-pool
+    <run id>" on each user, pool group and PSO, and on the pool OU if this run
+    made it (an OU that was already there isn't flagged). A pool user is a
+    flagged user in the pool OU; an unflagged one there is left alone. The
+    flag is set whether or not the run took a snapshot. With a snapshot the
+    revert is the cleanup; without one, cleanup.ps1 deletes flagged objects.
 #>
 param([Parameter(Mandatory)] $Context)
 
@@ -35,6 +42,9 @@ $settings = @{
     LockoutThreshold = 3
     Description      = 'Password pool test user (CERT password-pool)'
     RunId            = [string] $Context.Run.id
+    # The flag cleanup.ps1 deletes by (it matches the prefix, any run id).
+    Flag             = "$PoolFlagPrefix $([string] $Context.Run.id)"
+    FlagPrefix       = $PoolFlagPrefix
 }
 $users = @($plan.Users | ForEach-Object { [pscustomobject]@{ Sam = $_.Sam; First = $_.First; Last = $_.Last; State = $_.State; Tier = $_.Tier; Locked = $_.Locked; CannotChange = $_.CannotChange; LogOn = $_.LogOn } })
 $tiers = @($plan.Tiers)
@@ -53,8 +63,9 @@ $r = Invoke-CertTarget -Context $Context -Instance $Context.Targets.dc -Argument
     $parent = ($OuDn -split ',', 2)[1]
     try { $null = Get-ADOrganizationalUnit -Identity $parent -Server $pdc }
     catch { throw "The lab's standard-users OU $parent isn't there, so the pool OU can't be made under it." }
+    $flag = @{ adminDescription = $S.Flag }
     try { $null = Get-ADOrganizationalUnit -Identity $OuDn -Server $pdc; Say "pool OU $OuDn already there" }
-    catch { New-ADOrganizationalUnit -Name $ouName -Path $parent -ProtectedFromAccidentalDeletion $false -Server $pdc; Say "created $OuDn" }
+    catch { New-ADOrganizationalUnit -Name $ouName -Path $parent -ProtectedFromAccidentalDeletion $false -OtherAttributes $flag -Server $pdc; Say "created $OuDn" }
 
     # 2. Groups and PSOs. Lockout: locked until an admin unlocks, if a PSO
     # takes it (msDS-LockoutDuration 0x8000000000000000, "forever"); if not,
@@ -71,7 +82,7 @@ $r = Invoke-CertTarget -Context $Context -Instance $Context.Targets.dc -Argument
         $group = Get-ADGroup -Filter "Name -eq '$groupName'" -Server $pdc
         if (-not $group) {
             $group = New-ADGroup -Name $groupName -SamAccountName $groupName -GroupScope Global -GroupCategory Security `
-                -Path $OuDn -Description "Password pool: PSO $psoName" -Server $pdc -PassThru
+                -Path $OuDn -Description "Password pool: PSO $psoName" -OtherAttributes $flag -Server $pdc -PassThru
         }
         $groups[$t.Key] = $group
 
@@ -89,7 +100,7 @@ $r = Invoke-CertTarget -Context $Context -Instance $Context.Targets.dc -Argument
             }
             try {
                 if ($pso) { Set-ADFineGrainedPasswordPolicy -Identity $pso @p -Server $pdc }
-                else { $pso = New-ADFineGrainedPasswordPolicy -Name $psoName -Precedence (900 + $i) @p -ProtectedFromAccidentalDeletion $false -Server $pdc -PassThru }
+                else { $pso = New-ADFineGrainedPasswordPolicy -Name $psoName -Precedence (900 + $i) @p -ProtectedFromAccidentalDeletion $false -OtherAttributes $flag -Server $pdc -PassThru }
                 $set = $age; break
             } catch { $refused += "$age ($($_.Exception.Message))" }
         }
@@ -105,7 +116,8 @@ $r = Invoke-CertTarget -Context $Context -Instance $Context.Targets.dc -Argument
         $i++
     }
 
-    # 3. Users. A name another account already has (outside the pool) gets a number.
+    # 3. Users. A name another account already has (outside the pool, or in
+    # the pool OU without the flag) gets a number.
     $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
     function New-PoolPassword {
         $sets = 'ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnpqrstuvwxyz', '23456789', '!#%+=?-_'
@@ -117,7 +129,11 @@ $r = Invoke-CertTarget -Context $Context -Instance $Context.Targets.dc -Argument
     }
     $passwords = @{}
     $poolSams = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($u in @(Get-ADUser -SearchBase $OuDn -SearchScope OneLevel -Filter * -Server $pdc)) { $null = $poolSams.Add($u.SamAccountName) }
+    $unflagged = 0
+    foreach ($u in @(Get-ADUser -SearchBase $OuDn -SearchScope OneLevel -Filter * -Properties adminDescription -Server $pdc)) {
+        if ([string] $u.adminDescription -like "$($S.FlagPrefix)*") { $null = $poolSams.Add($u.SamAccountName) } else { $unflagged++ }
+    }
+    if ($unflagged) { $warnings.Add("$unflagged user(s) in $OuDn have no CERT password-pool flag (adminDescription): not pool users, so they are left alone.") }
     $taken = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($u in $Users) { $null = $taken.Add($u.Sam) }
     $created = 0; $reset = 0; $n = 0
@@ -141,13 +157,13 @@ $r = Invoke-CertTarget -Context $Context -Instance $Context.Targets.dc -Argument
             Set-ADAccountPassword -Identity $u.Sam -Reset -NewPassword $secure -Server $pdc
             Set-ADUser -Identity $u.Sam -Enabled $true -PasswordNeverExpires $never -CannotChangePassword ([bool] $u.CannotChange) `
                 -GivenName $u.First -Surname $u.Last -DisplayName "$($u.First) $($u.Last)" -Server $pdc
-            Set-ADUser -Identity $u.Sam -ChangePasswordAtLogon $must -Server $pdc
+            Set-ADUser -Identity $u.Sam -ChangePasswordAtLogon $must -Replace $flag -Server $pdc
             Unlock-ADAccount -Identity $u.Sam -Server $pdc
             $reset++
         } else {
             New-ADUser -Name $u.Sam -SamAccountName $u.Sam -UserPrincipalName "$($u.Sam)@$($S.UpnSuffix)" `
                 -GivenName $u.First -Surname $u.Last -DisplayName "$($u.First) $($u.Last)" `
-                -Path $OuDn -AccountPassword $secure -Enabled $true -Description $S.Description `
+                -Path $OuDn -AccountPassword $secure -Enabled $true -Description $S.Description -OtherAttributes $flag `
                 -PasswordNeverExpires $never -ChangePasswordAtLogon $must -CannotChangePassword ([bool] $u.CannotChange) -Server $pdc
             $created++
         }

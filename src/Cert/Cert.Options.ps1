@@ -22,6 +22,27 @@ function Get-CertModuleKind {
     if ($Manifest -and $Manifest.PSObject.Properties['kind'] -and $Manifest.kind) { [string] $Manifest.kind } else { 'scenario' }
 }
 
+function Get-CertModuleCleanup {
+    # The module's cleanup script (a file name), or $null. A module with one
+    # may be run without a snapshot: cleanup.ps1 then deletes what it built.
+    param($Manifest)
+    if ($Manifest -and $Manifest.PSObject.Properties['cleanup'] -and $Manifest.cleanup) { [string] $Manifest.cleanup } else { $null }
+}
+
+function ConvertFrom-CertAnswer {
+    # One answer to a yes/no prompt (CONTRIBUTING.md, Prompts): 'yes' for y or
+    # yes, 'no' for n or no, 'back' for q, ignoring case and spaces around it.
+    # Anything else, empty included, is $null: there's no default, so the
+    # prompt asks again.
+    param([AllowNull()] [AllowEmptyString()] [string] $Text)
+    switch -Regex (([string] $Text).Trim()) {
+        '^(y|yes)$' { return 'yes' }
+        '^(n|no)$'  { return 'no' }
+        '^q$'       { return 'back' }
+    }
+    $null
+}
+
 function Test-CertOptionManifest {
     # Problems with a manifest's options and options_check (empty = valid).
     param([Parameter(Mandatory)] $Manifest, [Parameter(Mandatory)] [string] $Folder)

@@ -77,6 +77,19 @@ pre-flight -> snapshot -> open access for the fixer -> engagement account -> bre
      deletes the account's profile.
    - Keep the snapshot set to run again from the same point, or delete it.
 
+**A fixture without a snapshot.** A fixture whose module has a cleanup script
+(`password-pool` does) asks *Take a snapshot first?* before it builds. Answer
+`n` and nothing is snapshotted: pre-flight skips the storage checks, and
+*Clean up and end the run* rolls nothing back. Instead the module's
+`cleanup.ps1` deletes what it built (only objects it flagged), and CERT
+deletes the tool account and undoes the access it opened for the assessor,
+from what it recorded opening it. Tombstones, event logs and used RIDs stay
+behind. Scenarios always take a snapshot.
+
+**Prompts.** Every yes/no question shows `[y/n/q]` and needs an answer:
+Enter doesn't count as no. `q` goes back to the previous menu with nothing
+done. Number and text prompts show their default; Enter takes it.
+
 Each run has a record and a report (`report.md`) in `C:\MidCoastLab\cert-runs\<run id>\`:
 the module and version, the timeline, time to cause, time to repair, and the
 result of every check. The report includes the module's reference solution
@@ -174,7 +187,8 @@ two menus.
 - check the repair
 - show the reference solution (to the owner)
 - write the report
-- revert and end the run
+- revert and end the run (or, for a fixture built without a snapshot,
+  clean up and end the run)
 
 Quitting leaves the run open; the next `Start-Cert.ps1` picks it up.
 
@@ -213,7 +227,8 @@ that run can't be reverted: check with the lab owner first.
 
 Before the snapshot, CERT asks for the module's options (for
 `password-pool`: how many users, and the share locked out, expired and
-must-change), checks them and shows what it will build.
+must-change), checks them and shows what it will build. For `password-pool`
+it then asks whether to take a snapshot at all.
 
 Each has a `briefing.md` (what the owner tells the fixer) and a `solution.md`
 (what was done, what a fixer should find, a reference fix). Writing your own:
@@ -231,7 +246,7 @@ trust, and read what changed before you take an update.
 Start-Cert.ps1             the control panel
 cert.config.example.yaml   settings and their defaults (copy to cert.config.yaml to change)
 src/Cert/                  the CERT module: lab, Proxmox, guests, catalog, runs, reports
-modules/<id>/              modules: module.yaml, break.ps1, verify.ps1, briefing.md, solution.md (and options.ps1)
+modules/<id>/              modules: module.yaml, break.ps1, verify.ps1, briefing.md, solution.md (and options.ps1, cleanup.ps1)
 tools/Test-CertModule.ps1  checks modules (for contributors and CI)
 tools/cert-snapshots.sh    list/remove CERT snapshot sets on the Proxmox host
 tests/Run-Tests.ps1        offline tests (fake Proxmox, no guests)

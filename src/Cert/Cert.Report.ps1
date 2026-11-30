@@ -45,7 +45,9 @@ function Write-CertReport {
     $L.Add('')
     $L.Add('## Lab')
     $L.Add('')
-    $L.Add("Snapshot set ``$($Run.snapshot.name)``$(if ($Run.snapshot.ram) { ' (with RAM)' }): $(@($Run.set | ForEach-Object { "$($_.name) ($($_.role), $($_.vmid))" }) -join ', ').")
+    $machines = @($Run.set | ForEach-Object { "$($_.name) ($($_.role), $($_.vmid))" }) -join ', '
+    if ((Get-CertRunRevert $Run) -eq 'cleanup') { $L.Add("No snapshot: the run ends by deleting what it made (the module's cleanup, the engagement account, the assessor's access). Machines: $machines.") }
+    else { $L.Add("Snapshot set ``$($Run.snapshot.name)``$(if ($Run.snapshot.ram) { ' (with RAM)' }): $machines.") }
     if ($Run.assessor) { $L.Add("The $(if ($fixture) { 'tool ran from' } else { 'fixer worked on' })  $($Run.assessor.name) ($($Run.assessor.address))$(if ($Run.assessor.is_mgmt) { ', the lab''s MGMT' }).") }
     if ($Run.engagement -and $Run.engagement.account) { $L.Add("Engagement account: ``$($Run.engagement.account)`` ($($Run.engagement.access)).") }
     $L.Add('')

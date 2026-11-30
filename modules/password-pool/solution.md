@@ -28,6 +28,27 @@
   half up, and normal users take the rest. 50 users at the defaults: 5 locked,
   8 expired, 8 must change, 34 normal.
 - Passwords are random per user and were never written anywhere.
+- Every object the build created is flagged: `adminDescription` is
+  `CERT password-pool <run id>` on each user, pool group and PSO, and on the
+  pool OU if the build made it. A user in the pool OU without the flag isn't
+  a pool user: the build leaves it alone, with a warning.
+
+**How the run ends:** the owner chose when starting it.
+- **With a snapshot:** the revert rolls every lab VM back, so the pool, the
+  tool account and the assessor's access are gone with everything else.
+- **Without a snapshot:** nothing is rolled back. *Clean up and end the run*
+  runs `cleanup.ps1` on the PDC emulator, which deletes only flagged objects:
+  the users in the pool OU, the pool PSOs, the pool groups, then the pool OU
+  if the build made it and nothing else is in it. CERT then deletes the tool
+  account, removes the firewall rules, WinRM listener and Remote Desktop
+  setting it opened for the assessor, and has every DC pull replication.
+  What a snapshot would have hidden stays behind:
+  - tombstones of the deleted objects (or Recycle Bin objects, if the bin is
+    on);
+  - the logon, bad-password and lockout events (4624, 4625, 4740) on the
+    PDC emulator;
+  - the RIDs used, one per object (up to about 5,000 a run). That's harmless
+    at a lab's scale.
 
 **The answer key:** `password-pool.csv` in the run folder, written by every
 read-back, one row per pool user: planned state, password expires (date,

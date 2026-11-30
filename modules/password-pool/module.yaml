@@ -1,5 +1,5 @@
 id: password-pool
-version: 1.0.1
+version: 1.1.0
 name: Password pool
 summary: A pool of AD users in known password and lockout states, to check what a reporting tool says
 kind: fixture
@@ -11,7 +11,7 @@ authors:
 tags: [fixture, passwords, lockout, fine-grained-password-policy, reporting]
 
 requires:
-  cert: ">=0.3"
+  cert: ">=0.6"
   lab: ">=1.5"
   roles:
     DC: 1
@@ -75,3 +75,6 @@ options_check: options.ps1
 break: break.ps1
 verify: verify.ps1
 solution: solution.md
+# The owner may build it without a snapshot: cleanup.ps1 then deletes every
+# object break.ps1 flagged, when the run ends.
+cleanup: cleanup.ps1
