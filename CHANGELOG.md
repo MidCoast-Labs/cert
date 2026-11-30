@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.0 (Nov 2026): no clock in a run
+
+- **The clock is gone**
+  ([cert#6](https://github.com/MidCoast-Labs/cert/issues/6)). A scenario is
+  about whether the repair works, not how fast it was, so CERT no longer
+  times anyone, in any module. The clock belonged to the framework, not to
+  modules, so no module can bring it back.
+  - The run menu has no **Start the clock**. The other items keep their
+    numbers (1, 3 to 9), as the fixture menu already skips some.
+  - `Start-CertClock` is removed, and with it the `InProgress` state and the
+    `handed over` event. A run goes Broken -> (Repaired) -> Reverted.
+  - The header no longer shows `Clock: ... since handover`.
+  - The `repaired` event says `check passed`, without `after <duration>`.
+  - The report has no *Time to cause* or *Time to repair* rows; it keeps
+    *Repair checks*. `Get-CertRunSummary` returns `CheckAttempts` and
+    `Repaired` only.
+  - *Past runs* shows `repaired yes/no` instead of the time to repair.
+- **Timestamps stay.** Every event, *Record: cause identified* and notes
+  included, is still in the timeline with its time, so the report shows when
+  things happened and in what order.
+- **Old run records** need nothing: one left `InProgress` with a
+  `handed over` event still loads, can be checked and reverted, and shows
+  that event in its timeline. A report written again from *Past runs* loses
+  its two time rows.
+
 ## 0.6.0 (Nov 2026): password-pool without a snapshot; one prompt standard
 
 - **A fixture can run without a snapshot**

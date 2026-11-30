@@ -214,10 +214,9 @@ engagement account and revert, with these differences:
   the owner chooses *Re-read*. A failed check is a warning that the fixture
   isn't quite as planned; use `-Severity Medium` and say what differs. Every
   read-back's results are kept, and the report shows the last.
-- The run's state after the build is `Built`. There's no clock, cause or
-  repair: the run menu offers the handover, Re-read, a note, the solution,
-  the report and the revert. `Test-CertRepair` and `Start-CertClock` refuse
-  a fixture.
+- The run's state after the build is `Built`. There's no cause or repair:
+  the run menu offers the handover, Re-read, a note, the solution, the
+  report and the revert. `Test-CertRepair` refuses a fixture.
 - A fixture can't run blind, and surprise runs never pick one.
 - `solution.md` is the answer key: what was built and how to see it.
 - **A run without a snapshot** (`cleanup: cleanup.ps1`). A fixture that

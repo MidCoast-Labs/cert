@@ -7,7 +7,7 @@
     A menu on the lab's active MGMT. Without an open run: update modules, list
     them, start a scenario (or a surprise one), test the snapshot round trip,
     manage snapshot sets and look at past runs. With a run open: hand over,
-    start the clock, record milestones, check the repair, revert.
+    record milestones, check the repair, revert.
 
     Run it from the account you use for the lab pipeline (your -a account),
     in PowerShell 7. It asks for the lab vault's master password when needed.
@@ -48,8 +48,6 @@ function Show-Header($Config, $Lab, $Run) {
     if ($Run) {
         $what = if ($Run.blind) { '(hidden: blind run)' } else { "$($Run.module.name) [$($Run.module.id) $($Run.module.version)]" }
         Write-Host "Open run: $($Run.id), $what, $($Run.state)" -ForegroundColor Yellow
-        $h = Get-CertRunEventTime -Run $Run -Event 'handed over'
-        if ($h -and $Run.state -eq 'InProgress') { Write-Host "Clock: $(Format-CertDuration ((Get-Date).ToUniversalTime() - $h)) since handover" }
     }
     Write-Host ''
 }
@@ -196,7 +194,6 @@ function Invoke-RunMenu($Config, $Lab, $Run, $Modules) {
     if ($Run.state -eq 'BreakFailed') { Write-Warning "The break failed (8 writes the report with the reason). $(if ((Get-CertRunRevert $Run) -eq 'cleanup') { 'Clean up and end the run' } else { 'Revert the run' }) (9), then start it again." }
     if ((Get-CertModuleKind $Run.module) -eq 'fixture') { return (Invoke-FixtureRunMenu $Config $Lab $Run $module) }
     Write-Host '  1. Show the handover (briefing, account)'
-    Write-Host '  2. Start the clock (handed over to the fixer)'
     Write-Host '  3. Check the break took'
     Write-Host '  4. Record: cause identified'
     Write-Host '  5. Add a note'
@@ -207,7 +204,6 @@ function Invoke-RunMenu($Config, $Lab, $Run, $Modules) {
     Write-Host '  R. Reload    Q. Quit (the run stays open)'
     switch (Read-Choice 'Choice') {
         '1' { if ($Run.state -eq 'BreakFailed') { Write-Warning 'Nothing to hand over: the break failed.' } elseif ($module) { Show-Handover $Config $Lab $Run $module } }
-        '2' { Start-CertClock -Config $Config -Run $Run -Fixer (Read-Host 'Fixer (name, optional)') }
         '3' { if ($module) { if (Test-CertBreak -Config $Config -Lab $Lab -Run $Run -Module $module) { Write-Host 'The break took.' } } }
         '4' { Add-CertRunNote -Config $Config -Run $Run -CauseIdentified -Text (Read-Host 'What the fixer identified') }
         '5' { $t = Read-Host 'Note'; if ($t) { $Run.notes = @($Run.notes) + "$((Get-Date).ToUniversalTime().ToString('HH:mm'))Z $t"; Add-CertRunNote -Config $Config -Run $Run -Text $t } }
@@ -259,7 +255,7 @@ function Invoke-EndRun($Config, $Lab, $Run) {
 }
 
 function Invoke-FixtureRunMenu($Config, $Lab, $Run, $Module) {
-    # A fixture is built to be looked at: no clock, cause or repair.
+    # A fixture is built to be looked at: no cause or repair.
     Write-Host '  1. Show the handover (briefing, account)'
     Write-Host '  3. Re-read (runs its checks again and rewrites what it wrote)'
     Write-Host '  5. Add a note'
@@ -362,7 +358,7 @@ function Invoke-MainMenu($Config, $Lab, $Modules) {
             $runs = @(Get-CertRuns -Config $Config)
             if (-not $runs) { Write-Host 'No runs yet.' }
             $i = 1
-            foreach ($r in $runs) { $s = Get-CertRunSummary -Run $r; Write-Host ('  {0,2}. {1}  {2,-28} {3,-10} repair {4}' -f $i++, $r.id, $r.module.id, $r.state, $(if ($s.TimeToRepair) { $s.TimeToRepair } else { '-' })) }
+            foreach ($r in $runs) { $s = Get-CertRunSummary -Run $r; Write-Host ('  {0,2}. {1}  {2,-28} {3,-10} repaired {4}' -f $i++, $r.id, $r.module.id, $r.state, $(if ($s.Repaired) { 'yes' } else { 'no' })) }
             $n = Read-Choice 'Number for its report (Enter or q: back)'
             if ($n -eq 'q') { return 'reload' }
             if ($n -match '^\d+$' -and [int] $n -ge 1 -and [int] $n -le $runs.Count) { Get-Content (Write-CertReport -Config $Config -Run $runs[[int] $n - 1]) | Write-Host }

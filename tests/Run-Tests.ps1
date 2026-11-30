@@ -519,7 +519,7 @@ Assert "a verify.ps1 that throws doesn't prove the break" { -not $took -and $bro
 $failedRun = [pscustomobject]@{ id = 'CERT-261123-1649-00'; state = 'BreakFailed'; blind = $false; timeline = @(); updated_utc = $null }
 $timeMod = @($mods | Where-Object Id -eq 'dc-time-skew')[0]
 Assert 'a failed break is not checked' { -not (Test-CertBreak -Config $config -Lab $L -Run $failedRun -Module $timeMod 3>$null) -and @($failedRun.timeline).Count -eq 0 }
-Assert-Throws 'nor handed to the clock' { Start-CertClock -Config $config -Run $failedRun } '*BreakFailed*'
+Assert 'there is no clock to start (cert#6)' { -not (Get-Command Start-CertClock -ErrorAction SilentlyContinue) }
 & $cert {
     param($c)
     foreach ($n in 'Test-Connection', 'New-PSSession', 'Invoke-Command', 'Remove-PSSession') { Remove-Item "function:$n" }
@@ -618,9 +618,9 @@ $run = [pscustomobject]@{
 }
 Save-CertRun -Config $config -Run $run
 $s = Get-CertRunSummary -Run (Get-CertRun -Config $config -Id $run.id)
-Assert 'time to cause' { $s.TimeToCause -eq '12m 30s' }
-Assert 'time to repair' { $s.TimeToRepair -eq '35m 05s' }
+Assert 'a run from before 0.7 (InProgress, handed over) still loads; its summary has no timings' { $s.Repaired -and $s.CheckAttempts -eq 0 -and -not ($s.PSObject.Properties.Name -match 'Time|Handed') }
 $rep = Get-Content (Write-CertReport -Config $config -Run $run) -Raw
+Assert 'the report has no timer rows, but keeps every event with its timestamp' { $rep -notmatch 'Time to cause' -and $rep -notmatch 'Time to repair' -and $rep -match '\| Repair checks \| 0 \|' -and $rep -match '2026-11-06 18:52:30 \*\*cause identified\*\*: GPO gone' -and $rep -match '2026-11-06 18:40:00 \*\*handed over\*\*' }
 Assert 'report has the module and timeline' { $rep -match 'gpo-deleted' -and $rep -match 'cause identified' -and $rep -match '\[x\] `LAPS-002`' }
 Assert 'no solution in the report while the run is open' { $rep -notmatch 'Reference solution' }
 $run.state = 'Reverted'
@@ -641,12 +641,26 @@ Assert 'a fixture that reads back as planned passes, and the options reach verif
 $fixRun.options = [pscustomobject]@{ total = 13 }
 Assert 'a mismatch is a warning, kept in the checks' { -not (Test-CertBreak -Config $config -Lab $L -Run $fixRun -Module $fm 6>$null 3>$null) -and $fixRun.timeline[-1].detail -like "1 of 2 check(s) don't match: locked-out" -and @($fixRun.checks).Count -eq 2 }
 Assert-Throws 'a fixture has no repair to check' { Test-CertRepair -Config $config -Lab $L -Run $fixRun -Module $fm } '*is a fixture*no repair*'
-Assert-Throws 'nor a clock' { Start-CertClock -Config $config -Run $fixRun } '*fixture*no clock*'
 Save-CertRun -Config $config -Run $fixRun
 Set-Content (Join-Path (Get-CertRunsPath -Config $config) "$($fixRun.id)/password-pool.csv") 'x'
 $frep = Get-Content (Write-CertReport -Config $config -Run $fixRun) -Raw
 Assert 'fixture report: no time to repair; a Fixture section with the last read-back and the file' { $frep -notmatch 'Time to repair' -and $frep -match '## Fixture' -and $frep -match '\| locked-out \| warning \| planned 5, actual 4 \|' -and $frep -match 'password-pool\.csv' -and $frep -match '\| Options \| total=13 \|' -and $frep -notmatch 'Last repair check' }
 Assert 'a scenario report is unchanged: no Fixture section' { (Get-Content (Write-CertReport -Config $config -Run $run) -Raw) -notmatch '## Fixture' }
+
+Write-Host 'A repair with no handover and no timer (cert#6)'
+$fixedDir = Join-Path $tmp 'scenario-verify'
+New-Item -ItemType Directory -Path $fixedDir -Force | Out-Null
+Set-Content (Join-Path $fixedDir 'verify.ps1') "param(`$Context)`nNew-CertCheck -Name 'gpo-back' -Passed `$true -Detail 'found'"
+$sm = [pscustomobject]@{ Manifest = [pscustomobject]@{ id = 'scn'; kind = 'scenario'; expected_failures = @(); verify = 'verify.ps1' }; Path = $fixedDir }
+$scnRun = [pscustomobject]@{ id = 'CERT-261130-1600-00'; state = 'Broken'; blind = $false; targets = [pscustomobject]@{}; expected = @(); checks = @(); updated_utc = $null; options = [pscustomobject]@{}
+    module = [pscustomobject]@{ id = 'scn'; name = 'Scenario'; version = '1.0.0'; kind = 'scenario'; source = 'cert'; path = $fixedDir }; lab = [pscustomobject]@{ site = 's'; release = 'r'; version = '1.6' }; set = @(); snapshot = [pscustomobject]@{ name = 'CERT-261130-1600-00' }; notes = @(); engagement = $null; assessor = $null; cert = '0.7.0'; owner = 't'
+    timeline = @([pscustomobject]@{ at = '2026-11-30T16:00:00Z'; event = 'broken'; detail = $null }) }
+Add-CertRunNote -Config $config -Run $scnRun -CauseIdentified -Text 'GPO gone' 6>$null
+$r = Test-CertRepair -Config $config -Lab $L -Run $scnRun -Module $sm 6>$null
+Assert 'a run never handed over reaches Repaired; the event is just "check passed"' { $r.Passed -and $scnRun.state -eq 'Repaired' -and $scnRun.timeline[-1].event -eq 'repaired' -and $scnRun.timeline[-1].detail -eq 'check passed' }
+Assert 'cause identified is kept, timestamped, before the repair' { $e = @($scnRun.timeline | Where-Object event -eq 'cause identified')[0]; $e -and $e.detail -eq 'GPO gone' -and [datetime]::Parse($e.at) -le [datetime]::Parse($scnRun.timeline[-1].at) }
+$srep = Get-Content (Write-CertReport -Config $config -Run $scnRun) -Raw
+Assert 'its report has no timer rows and one repair check' { $srep -notmatch 'Time to' -and $srep -match '\| Repair checks \| 1 \|' -and $srep -match 'cause identified' }
 
 Write-Host 'Ending a run without a snapshot (fake guests and Proxmox)'
 Assert 'a run record from before 0.6 (no revert) is rolled back' { (Get-CertRunRevert ([pscustomobject]@{ id = 'x' })) -eq 'snapshot' -and (Get-CertRunRevert ([pscustomobject]@{ revert = 'snapshot' })) -eq 'snapshot' -and (Get-CertRunRevert ([pscustomobject]@{ revert = 'cleanup' })) -eq 'cleanup' }
