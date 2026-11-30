@@ -2,6 +2,7 @@
 #
 #   Prepared -> Snapshotted -> Broken -> InProgress -> (Repaired) -> Reverted
 #   (a fixture: Prepared -> Snapshotted -> Built -> Reverted)
+#   (a fixture run without a snapshot: Prepared -> Built -> Reverted)
 #
 # A run's record lives in runs_path/<run id>/run.json; the run id is the
 # snapshot set's name (CERT-<YYMMDD>-<HHMM>-<NN>). While a run is open, the lock
@@ -13,6 +14,13 @@
 # MGMT is the exception: it's never in the snapshot. When the fixer works on
 # MGMT (the default assessor), CERT changes nothing there but the engagement
 # account's sign-in, and the revert removes that itself.
+#
+# A fixture with a cleanup script (module.yaml cleanup:) may run without a
+# snapshot instead (Start-CertRun -NoSnapshot; run.revert = 'cleanup'). The
+# run id and the lock are the same. Ending it (Restore-CertRun -> Clear-CertRun)
+# rolls nothing back: the module's cleanup.ps1 deletes what it built, and CERT
+# undoes its own changes, the engagement account and the assessor's access,
+# from what it recorded when it made them.
 
 # ── Records ───────────────────────────────────────────────────────────────
 
@@ -59,7 +67,7 @@ function Write-CertLock {
     [pscustomobject]@{
         scenario = if ($Run.blind) { '(blind run)' } else { $Run.module.id }
         started  = $Run.created_utc
-        snapshot = $Run.snapshot.name
+        snapshot = if ($Run.snapshot) { $Run.snapshot.name } else { $null }   # $null: a run without a snapshot
         run      = $Run.id
         by       = $Run.owner
     } | ConvertTo-Json | Set-Content -Path (Get-CertLockPath -Config $Config) -Encoding utf8NoBOM
@@ -126,11 +134,13 @@ function Get-CertSnapshotSetMembers {
 function Test-CertPreflight {
     # Everything that must be true before a run starts. Returns
     # @{ Ok; Errors; Warnings; Members; Vms; Baseline }. -SkipBaseline skips the
-    # lab validation (only for a snapshot test).
+    # lab validation (only for a snapshot test). -NoSnapshot (a run without a
+    # snapshot) skips the storage, RAM and max_sets checks; the set's members,
+    # VMs and baseline are still collected.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] $Config, [Parameter(Mandatory)] $Lab, $Module,
-        [switch] $SkipBaseline
+        [switch] $SkipBaseline, [switch] $NoSnapshot
     )
     $err = [Collections.Generic.List[string]]::new()
     $warn = [Collections.Generic.List[string]]::new()
@@ -180,7 +190,7 @@ function Test-CertPreflight {
             $vms += [pscustomobject]@{ Instance = $i; Vm = $vm }
         } catch { $err.Add($_.Exception.Message) }
     }
-    if ($vms) {
+    if ($vms -and -not $NoSnapshot) {
         foreach ($s in Get-CertStorageUse -Lab $Lab -Nodes @($vms.Vm.Node)) {
             if ($null -eq $s.UsedPercent) { $warn.Add("Couldn't read the use of $($s.Storage) on $($s.Node)$(if ($s.Error) { ": $($s.Error)" }).") }
             elseif ($s.UsedPercent -ge [double] $Config.snapshot.storage_warn_percent) {
@@ -190,9 +200,11 @@ function Test-CertPreflight {
         $ramGb = [math]::Round((($vms.Vm | Measure-Object MaxMem -Sum).Sum) / 1GB, 1)
         if ($Config.snapshot.include_ram) { $warn.Add("RAM is included: about $ramGb GB of extra space on top of the disk changes.") }
     }
-    $existing = @(Get-CertSnapshotSets -Lab $Lab -Members $members)
-    if ($existing.Count -ge [int] $Config.snapshot.max_sets) {
-        $err.Add("$($existing.Count) CERT snapshot sets already exist (max_sets $($Config.snapshot.max_sets)). Remove some first (menu: Snapshots).")
+    if (-not $NoSnapshot) {
+        $existing = @(Get-CertSnapshotSets -Lab $Lab -Members $members)
+        if ($existing.Count -ge [int] $Config.snapshot.max_sets) {
+            $err.Add("$($existing.Count) CERT snapshot sets already exist (max_sets $($Config.snapshot.max_sets)). Remove some first (menu: Snapshots).")
+        }
     }
 
     $baseline = @()
@@ -493,7 +505,7 @@ function Remove-CertSnapshotSet {
     [CmdletBinding(SupportsShouldProcess)]
     param([Parameter(Mandatory)] $Config, [Parameter(Mandatory)] $Lab, [Parameter(Mandatory)] [string] $Name)
     $active = Get-CertActiveRun -Config $Config
-    if ($active -and $active.snapshot.name -eq $Name) { throw "$Name belongs to the open run $($active.id); revert it first." }
+    if ($active -and $active.snapshot -and $active.snapshot.name -eq $Name) { throw "$Name belongs to the open run $($active.id); revert it first." }
     $set = @(Get-CertSnapshotSets -Lab $Lab | Where-Object Name -eq $Name)[0]
     if (-not $set) { return "No snapshot set $Name." }
     foreach ($row in $set.Vms) {
@@ -508,53 +520,125 @@ function Remove-CertSnapshotSet {
 function Enable-CertAssessorAccess {
     # Lets the assessor reach every machine in the set the way a fixer
     # would need to: WinRM (HTTPS and HTTP), Remote Desktop, ping. The lab
-    # normally allows WinRM from MGMT only. Undone by the revert.
+    # normally allows WinRM from MGMT only. Undone by the revert; for a run
+    # without a snapshot, by Undo-CertAssessorAccess, from what is recorded
+    # here in the run (assessor_access): per machine, the firewall rules this
+    # added, whether it made the WinRM HTTP listener, and fDenyTSConnections
+    # as it was before.
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Config, [Parameter(Mandatory)] $Lab, [Parameter(Mandatory)] $Run, [Parameter(Mandatory)] [object[]] $Members)
     $a = Get-CertAssessor -Config $Config -Lab $Lab
     if (-not $a) { return 'no assessor; no access opened' }
     $allow = @($Config.assessor.allow | Where-Object { $_ })
     $rdpFrom = @($Config.assessor.rdp_from | Where-Object { $_ })
+    if (-not $Run.PSObject.Properties['assessor_access']) { $Run | Add-Member -NotePropertyName assessor_access -NotePropertyValue @() }
     $out = @()
     foreach ($i in $Members) {
         $isAssessor = ($i.ipv4 -eq $a.Address)
         $r = Invoke-CertGuest -Lab $Lab -Instance $i -ArgumentList $a.Address, $allow, $isAssessor, $rdpFrom -ScriptBlock {
             param($From, $Allow, $IsAssessor, $RdpFrom)
             $done = @()
+            $rules = @()
+            $listener = $false
+            $rdpChanged = $false
+            $denyBefore = $null
+            $ts = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+            # A rule that's already there (an earlier run) isn't this run's to
+            # remove: returns the rule's name only when this call made it.
+            function Add-Rule([hashtable] $Rule) {
+                if (Get-NetFirewallRule -Name $Rule.Name -ErrorAction SilentlyContinue) { return }
+                New-NetFirewallRule @Rule -Direction Inbound -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
+                if (Get-NetFirewallRule -Name $Rule.Name -ErrorAction SilentlyContinue) { $Rule.Name }
+            }
+            # Allows Remote Desktop; returns fDenyTSConnections as it was ($null: not set).
+            function Open-Rdp {
+                $before = (Get-ItemProperty $ts -Name fDenyTSConnections -ErrorAction SilentlyContinue).fDenyTSConnections
+                Set-ItemProperty $ts -Name fDenyTSConnections -Value 0
+                $before
+            }
             if ($IsAssessor) {
                 if ($RdpFrom) {
-                    Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
-                    New-NetFirewallRule -Name 'CERT-Fixer-RDP' -DisplayName 'CERT: Remote Desktop for the fixer' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress $RdpFrom -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
+                    $b = Open-Rdp; if ($b -ne 0 -and -not $rdpChanged) { $rdpChanged = $true; $denyBefore = $b }
+                    $rules += @(Add-Rule @{ Name = 'CERT-Fixer-RDP'; DisplayName = 'CERT: Remote Desktop for the fixer'; Protocol = 'TCP'; LocalPort = 3389; RemoteAddress = $RdpFrom })
                     $done += "rdp from $($RdpFrom -join ',')"
                 }
-                return ($done -join ', ')
-            }
-            if ($Allow -contains 'winrm-https') {
-                New-NetFirewallRule -Name 'CERT-Assessor-WinRM-HTTPS' -DisplayName 'CERT: WinRM HTTPS from the assessor' -Direction Inbound -Protocol TCP -LocalPort 5986 -RemoteAddress $From -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
-                $done += 'winrm-https'
-            }
-            if ($Allow -contains 'winrm-http') {
-                # Kerberos/Negotiate still encrypts the session; this is the
-                # port Enter-PSSession and most tools use by default.
-                if (-not (Get-ChildItem WSMan:\localhost\Listener | Where-Object { $_.Keys -contains 'Transport=HTTP' })) {
-                    New-Item -Path WSMan:\localhost\Listener -Transport HTTP -Address * -Force | Out-Null
+            } else {
+                if ($Allow -contains 'winrm-https') {
+                    $rules += @(Add-Rule @{ Name = 'CERT-Assessor-WinRM-HTTPS'; DisplayName = 'CERT: WinRM HTTPS from the assessor'; Protocol = 'TCP'; LocalPort = 5986; RemoteAddress = $From })
+                    $done += 'winrm-https'
                 }
-                New-NetFirewallRule -Name 'CERT-Assessor-WinRM-HTTP' -DisplayName 'CERT: WinRM HTTP from the assessor' -Direction Inbound -Protocol TCP -LocalPort 5985 -RemoteAddress $From -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
-                $done += 'winrm-http'
+                if ($Allow -contains 'winrm-http') {
+                    # Kerberos/Negotiate still encrypts the session; this is the
+                    # port Enter-PSSession and most tools use by default.
+                    if (-not (Get-ChildItem WSMan:\localhost\Listener | Where-Object { $_.Keys -contains 'Transport=HTTP' })) {
+                        New-Item -Path WSMan:\localhost\Listener -Transport HTTP -Address * -Force | Out-Null
+                        $listener = $true
+                    }
+                    $rules += @(Add-Rule @{ Name = 'CERT-Assessor-WinRM-HTTP'; DisplayName = 'CERT: WinRM HTTP from the assessor'; Protocol = 'TCP'; LocalPort = 5985; RemoteAddress = $From })
+                    $done += 'winrm-http'
+                }
+                if ($Allow -contains 'rdp') {
+                    $b = Open-Rdp; if ($b -ne 0 -and -not $rdpChanged) { $rdpChanged = $true; $denyBefore = $b }
+                    $rules += @(Add-Rule @{ Name = 'CERT-Assessor-RDP'; DisplayName = 'CERT: Remote Desktop from the assessor'; Protocol = 'TCP'; LocalPort = 3389; RemoteAddress = $From })
+                    $done += 'rdp'
+                }
+                if ($Allow -contains 'icmp') {
+                    $rules += @(Add-Rule @{ Name = 'CERT-Assessor-ICMP'; DisplayName = 'CERT: ping from the assessor'; Protocol = 'ICMPv4'; IcmpType = 8; RemoteAddress = $From })
+                    $done += 'icmp'
+                }
             }
-            if ($Allow -contains 'rdp') {
-                Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
-                New-NetFirewallRule -Name 'CERT-Assessor-RDP' -DisplayName 'CERT: Remote Desktop from the assessor' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress $From -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
-                $done += 'rdp'
-            }
-            if ($Allow -contains 'icmp') {
-                New-NetFirewallRule -Name 'CERT-Assessor-ICMP' -DisplayName 'CERT: ping from the assessor' -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -RemoteAddress $From -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
-                $done += 'icmp'
-            }
-            $done -join ', '
+            [pscustomobject]@{ Done = ($done -join ', '); Rules = $rules; Listener = $listener; RdpChanged = $rdpChanged; DenyBefore = $denyBefore }
         }
-        $out += "$($i.name): $r"
+        $r = @($r | Where-Object { $_ -and $_.PSObject.Properties['Done'] })[-1]
+        if ($r) {
+            # Saved machine by machine, so a failure part-way still leaves a record of what to undo.
+            $Run.assessor_access = @($Run.assessor_access) + [pscustomobject]@{ name = $i.name; rules = @($r.Rules); listener = [bool] $r.Listener; rdp_changed = [bool] $r.RdpChanged; deny_ts_before = $r.DenyBefore }
+            Save-CertRun -Config $Config -Run $Run
+        }
+        $out += "$($i.name): $(if ($r) { $r.Done })"
     }
+    $out -join '; '
+}
+
+function Undo-CertAssessorAccess {
+    # Puts back what Enable-CertAssessorAccess recorded in the run, for a run
+    # without a snapshot: removes the rules it added and the HTTP listener it
+    # made, and sets fDenyTSConnections back. Rules, a listener or Remote
+    # Desktop that were there before the run are left as they were. Safe to
+    # run again.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Lab, [Parameter(Mandatory)] $Run)
+    $records = if ($Run.PSObject.Properties['assessor_access']) { @($Run.assessor_access | Where-Object { $_ }) } else { @() }
+    if (-not $records) { return 'nothing recorded to undo' }
+    $undo = {
+        param($Rules, $Listener, $RdpChanged, $DenyBefore)
+        $done = @()
+        foreach ($n in @($Rules | Where-Object { $_ })) {
+            if (Get-NetFirewallRule -Name $n -ErrorAction SilentlyContinue) { Remove-NetFirewallRule -Name $n -ErrorAction Stop; $done += "rule $n removed" }
+        }
+        if ($Listener) {
+            $l = @(Get-ChildItem WSMan:\localhost\Listener | Where-Object { $_.Keys -contains 'Transport=HTTP' })
+            foreach ($x in $l) { Remove-Item -Path $x.PSPath -Recurse -Force; $done += 'WinRM HTTP listener removed' }
+        }
+        if ($RdpChanged) {
+            $ts = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+            if ($null -eq $DenyBefore) { Remove-ItemProperty $ts -Name fDenyTSConnections -ErrorAction SilentlyContinue }
+            else { Set-ItemProperty $ts -Name fDenyTSConnections -Value ([int] $DenyBefore) }
+            $done += "fDenyTSConnections back to $(if ($null -eq $DenyBefore) { 'not set' } else { $DenyBefore })"
+        }
+        if ($done) { $done -join ', ' } else { 'nothing left' }
+    }
+    $bad = @()
+    $out = foreach ($x in $records) {
+        $inst = @($Lab.Instances | Where-Object name -eq $x.name)[0]
+        if (-not $inst) { $bad += "$($x.name) isn't in the ledger any more (rules left: $(@($x.rules) -join ', '))"; continue }
+        $rules = @($x.rules | Where-Object { $_ }); $listener = [bool] $x.listener; $rdp = [bool] $x.rdp_changed; $deny = $x.deny_ts_before
+        try { $r = Invoke-CertGuest -Lab $Lab -Instance $inst -ArgumentList $rules, $listener, $rdp, $deny -ScriptBlock $undo }
+        catch { $bad += "$($x.name): $($_.Exception.Message)"; continue }
+        "$($x.name): $r"
+    }
+    # Every machine is tried; any that failed are named together.
+    if ($bad) { throw "couldn't undo the access on $($bad -join '; ')$(if ($out) { " (done: $($out -join '; '))" })" }
     $out -join '; '
 }
 
@@ -654,22 +738,26 @@ function Start-CertRun {
     # fails after the snapshot leaves the run open so you can revert it.
     # -Options: the module's options (docs/module-spec.md); any left out take
     # their defaults, and invalid ones stop the run before the snapshot.
+    # -NoSnapshot: no snapshot is taken (only for a module with cleanup); the
+    # end of the run deletes what was built instead of rolling back.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] $Config, [Parameter(Mandatory)] $Lab, [Parameter(Mandatory)] $Module,
-        [switch] $Blind, [switch] $Force, [hashtable] $Options = @{}
+        [switch] $Blind, [switch] $Force, [hashtable] $Options = @{}, [switch] $NoSnapshot
     )
     $m = $Module.Manifest
     $kind = Get-CertModuleKind $m
+    if ($NoSnapshot -and -not (Get-CertModuleCleanup $m)) { throw "$($m.id) has no cleanup script, so it can only run from a snapshot: nothing was done." }
     if ($Blind -and $kind -eq 'fixture') { throw "$($m.id) is a fixture: it builds something to look at, so a blind run makes no sense." }
     $plan = Get-CertModulePlan -Module $Module -Options $Options -Lab $Lab
     if ($plan.Errors.Count) { throw "$($m.id): the options aren't valid, so nothing was done:`n  - $($plan.Errors -join "`n  - ")" }
     Write-Host "Pre-flight for $($m.id) $($m.version)..."
-    $pf = Test-CertPreflight -Config $Config -Lab $Lab -Module $Module
+    $pf = Test-CertPreflight -Config $Config -Lab $Lab -Module $Module -NoSnapshot:$NoSnapshot
     foreach ($w in $pf.Warnings) { Write-Warning $w }
     if (-not $pf.Ok) { throw "Pre-flight failed:`n  - $($pf.Errors -join "`n  - ")" }
 
     $targets = Resolve-CertTargets -Config $Config -Lab $Lab -Manifest $m
+    $endIt = if ($NoSnapshot) { 'Clean up and end the run' } else { 'Revert the run' }
     $name = New-CertSnapshotName -Lab $Lab -Vms @($pf.Vms.Vm)
     $assessor = Get-CertAssessor -Config $Config -Lab $Lab
     $run = [pscustomobject]@{
@@ -686,8 +774,10 @@ function Start-CertRun {
         set         = @($pf.Vms | ForEach-Object { [pscustomobject]@{ name = $_.Instance.name; role = $_.Instance.role; vmid = $_.Vm.VmId; node = $_.Vm.Node } })
         targets     = [pscustomobject] @{}
         assessor    = if ($assessor) { [pscustomobject]@{ name = $assessor.Name; address = $assessor.Address; is_mgmt = $assessor.IsMgmt } } else { $null }
-        snapshot    = [pscustomobject]@{ name = $name; ram = [bool] $Config.snapshot.include_ram }
+        revert      = if ($NoSnapshot) { 'cleanup' } else { 'snapshot' }
+        snapshot    = if ($NoSnapshot) { $null } else { [pscustomobject]@{ name = $name; ram = [bool] $Config.snapshot.include_ram } }
         baseline    = $pf.Baseline
+        assessor_access = @()
         engagement  = $null
         expected    = @()
         checks      = @()
@@ -701,21 +791,25 @@ function Start-CertRun {
     Add-CertRunEvent -Config $Config -Run $run -Event 'prepared' -Detail "$($m.id) $($m.version) against $($run.set.name -join ', ')"
     if ($plan.Options.Count) { Add-CertRunEvent -Config $Config -Run $run -Event 'options' -Detail $(if ($Blind) { 'details hidden (blind run)' } else { Format-CertOptions $plan.Options }) }
 
-    Write-Host "Snapshot set $name..."
-    try { New-CertSnapshotSet -Config $Config -Lab $Lab -Vms $pf.Vms -Name $name -Purpose "Run $name, module $($m.id) $($m.version)." }
-    catch {
-        Remove-Item (Get-CertLockPath -Config $Config) -Force -ErrorAction SilentlyContinue
-        $run.state = 'Failed'; Add-CertRunEvent -Config $Config -Run $run -Event 'snapshot failed' -Detail $_.Exception.Message
-        throw
+    if ($NoSnapshot) {
+        Add-CertRunEvent -Config $Config -Run $run -Event 'no snapshot' -Detail "the owner chose no snapshot: ending the run runs $(Get-CertModuleCleanup $m) and removes the tool account and the assessor's access"
+    } else {
+        Write-Host "Snapshot set $name..."
+        try { New-CertSnapshotSet -Config $Config -Lab $Lab -Vms $pf.Vms -Name $name -Purpose "Run $name, module $($m.id) $($m.version)." }
+        catch {
+            Remove-Item (Get-CertLockPath -Config $Config) -Force -ErrorAction SilentlyContinue
+            $run.state = 'Failed'; Add-CertRunEvent -Config $Config -Run $run -Event 'snapshot failed' -Detail $_.Exception.Message
+            throw
+        }
+        $run.state = 'Snapshotted'
+        Add-CertRunEvent -Config $Config -Run $run -Event 'snapshotted' -Detail "$name on $($pf.Vms.Count) VM(s)$(if ($run.snapshot.ram) { ', with RAM' })"
     }
-    $run.state = 'Snapshotted'
-    Add-CertRunEvent -Config $Config -Run $run -Event 'snapshotted' -Detail "$name on $($pf.Vms.Count) VM(s)$(if ($run.snapshot.ram) { ', with RAM' })"
 
     try {
         # Resumed VMs need a moment before WinRM answers again.
         foreach ($i in $pf.Members) {
             $s = Connect-CertGuest -Lab $Lab -Instance $i -TimeoutSeconds 300
-            if (-not $s) { throw "$($i.name) ($($i.ipv4)) doesn't answer over WinRM/HTTPS since the snapshot. Check on Proxmox that it's running, not paused (qm status <vmid> --verbose)." }
+            if (-not $s) { throw "$($i.name) ($($i.ipv4)) doesn't answer over WinRM/HTTPS$(if (-not $NoSnapshot) { ' since the snapshot' }). Check on Proxmox that it's running, not paused (qm status <vmid> --verbose)." }
             Remove-PSSession $s
         }
         Add-CertRunEvent -Config $Config -Run $run -Event 'assessor access' -Detail (Enable-CertAssessorAccess -Config $Config -Lab $Lab -Run $run -Members $pf.Members)
@@ -728,7 +822,7 @@ function Start-CertRun {
         }
     } catch {
         Add-CertRunEvent -Config $Config -Run $run -Event 'setup failed' -Detail $_.Exception.Message
-        throw "Run $($run.id) is open, but setting up after the snapshot failed: $($_.Exception.Message) Nothing has been broken. Revert the run (menu 9) to clean up."
+        throw "Run $($run.id) is open, but setting up $(if ($NoSnapshot) { 'the run' } else { 'after the snapshot' }) failed: $($_.Exception.Message) Nothing has been broken. End the run (menu 9) to clean up."
     }
 
     # The engagement account is created on one DC, and a scenario may switch
@@ -740,7 +834,7 @@ function Start-CertRun {
         } catch {
             $run.state = 'BreakFailed'
             Add-CertRunEvent -Config $Config -Run $run -Event 'break failed' -Detail "Nothing was broken: $($_.Exception.Message)"
-            Write-Warning 'Nothing was broken. Revert the run (menu 9), then start it again.'
+            Write-Warning "Nothing was broken. $endIt (menu 9), then start it again."
             return $run
         }
     }
@@ -756,7 +850,7 @@ function Start-CertRun {
     } catch {
         $run.state = 'BreakFailed'
         Add-CertRunEvent -Config $Config -Run $run -Event 'break failed' -Detail "Nothing was broken: $($_.Exception.Message)"
-        Write-Warning 'Nothing was broken. Revert the run (menu 9), then start it again.'
+        Write-Warning "Nothing was broken. $endIt (menu 9), then start it again."
         return $run
     }
 
@@ -769,7 +863,7 @@ function Start-CertRun {
     } catch {
         $run.state = 'BreakFailed'
         Add-CertRunEvent -Config $Config -Run $run -Event 'break failed' -Detail $_.Exception.Message
-        Write-Warning 'The break failed, perhaps part-way: the lab may be half-broken. Revert the run (menu 9).'
+        Write-Warning "The break failed, perhaps part-way: the lab may be half-broken. $endIt (menu 9)."
         return $run
     }
 
@@ -788,6 +882,20 @@ function Get-CertValidationSet {
     @($Lab.Instances | Where-Object { @($Run.set.name) -contains $_.name -and $skip -notcontains $_.name })
 }
 
+function New-CertRunContext {
+    # The $Context a module script gets after the break (verify.ps1,
+    # cleanup.ps1): the run's targets, as recorded, back as ledger instances.
+    param([Parameter(Mandatory)] $Config, [Parameter(Mandatory)] $Lab, [Parameter(Mandatory)] $Run, [Parameter(Mandatory)] $Manifest, [Parameter(Mandatory)] [string] $ModulePath)
+    $targets = [ordered]@{}
+    foreach ($p in $Run.targets.PSObject.Properties) {
+        $inst = @($Lab.Instances | Where-Object { @($p.Value) -contains $_.name })
+        $multi = @($Manifest.targets | Where-Object { $_.name -eq $p.Name -and $_.select -eq 'all-dcs' }).Count -gt 0
+        $targets[$p.Name] = if ($multi) { , $inst } else { $inst[0] }
+    }
+    $opts = if ($Run.PSObject.Properties['options']) { ConvertTo-CertOptionTable $Run.options } else { [ordered]@{} }
+    [pscustomobject]@{ Lab = $Lab; Config = $Config; Run = $Run; Targets = $targets; Assessor = (Get-CertAssessor -Config $Config -Lab $Lab); ModulePath = $ModulePath; Options = $opts }
+}
+
 function Invoke-CertVerify {
     # Runs the module's verify.ps1 and returns its checks (with a severity:
     # Critical unless the module says otherwise). @() if it has none.
@@ -795,14 +903,7 @@ function Invoke-CertVerify {
     param([Parameter(Mandatory)] $Config, [Parameter(Mandatory)] $Lab, [Parameter(Mandatory)] $Run, [Parameter(Mandatory)] $Module)
     $m = $Module.Manifest
     if (-not $m.verify) { return @() }
-    $targets = [ordered]@{}
-    foreach ($p in $Run.targets.PSObject.Properties) {
-        $inst = @($Lab.Instances | Where-Object { @($p.Value) -contains $_.name })
-        $multi = @($m.targets | Where-Object { $_.name -eq $p.Name -and $_.select -eq 'all-dcs' }).Count -gt 0
-        $targets[$p.Name] = if ($multi) { , $inst } else { $inst[0] }
-    }
-    $opts = if ($Run.PSObject.Properties['options']) { ConvertTo-CertOptionTable $Run.options } else { [ordered]@{} }
-    $ctx = [pscustomobject]@{ Lab = $Lab; Config = $Config; Run = $Run; Targets = $targets; Assessor = (Get-CertAssessor -Config $Config -Lab $Lab); ModulePath = $Module.Path; Options = $opts }
+    $ctx = New-CertRunContext -Config $Config -Lab $Lab -Run $Run -Manifest $m -ModulePath $Module.Path
     try {
         @(Invoke-CertModuleScript -Path (Join-Path $Module.Path $m.verify) -Context $ctx) | Where-Object { $_ } | ForEach-Object {
             $sev = if ($_.Passed) { 'Pass' } elseif ($_.Severity) { [string] $_.Severity } else { 'Critical' }
@@ -929,13 +1030,16 @@ function Test-CertRepair {
 function Restore-CertRun {
     # Ends a run: every VM in the set back to the snapshot, clocks set, the
     # lock removed. -RemoveSnapshot also deletes the set (default: keep it, so
-    # the same starting point can be used again).
+    # the same starting point can be used again). A run without a snapshot
+    # (run.revert = 'cleanup') is cleaned up instead (Clear-CertRun); a run
+    # record from before 0.6 has no revert field and is rolled back as always.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] $Config, [Parameter(Mandatory)] $Lab, [Parameter(Mandatory)] $Run,
         [switch] $RemoveSnapshot, [switch] $Force
     )
     if ($Run.state -eq 'Reverted') { throw "Run $($Run.id) is already reverted." }
+    if ((Get-CertRunRevert $Run) -eq 'cleanup') { return (Clear-CertRun -Config $Config -Lab $Lab -Run $Run) }
     if ($Lab.LedgerHash -ne $Run.lab.ledger_hash -and -not $Force) {
         throw "The lab's ledger changed since run $($Run.id) took its snapshot (a rotation or phase ran). Rolling back would bring back machines the ledger no longer lists. Sort the ledger out first, or use -Force if you're sure."
     }
@@ -971,6 +1075,92 @@ function Restore-CertRun {
     if ($RemoveSnapshot) {
         Add-CertRunEvent -Config $Config -Run $Run -Event 'snapshot removed' -Detail (Remove-CertSnapshotSet -Config $Config -Lab $Lab -Name $Run.snapshot.name -Confirm:$false)
     }
+    $Run
+}
+
+function Get-CertRunRevert {
+    # How a run ends: 'cleanup' (no snapshot was taken) or 'snapshot' (the
+    # default, and every run record from before 0.6).
+    param($Run)
+    if ($Run -and $Run.PSObject.Properties['revert'] -and $Run.revert -eq 'cleanup') { 'cleanup' } else { 'snapshot' }
+}
+
+function Remove-CertEngagementAccount {
+    # Deletes a run's engagement account from AD by its recorded SID, for a
+    # run without a snapshot. Only an account CERT made (eng-..., as
+    # New-CertEngagement names it) is deleted. Safe to run again.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Lab, [Parameter(Mandatory)] $Run)
+    $e = $Run.engagement
+    if (-not $e -or -not $e.account) { return 'no engagement account' }
+    if (-not $e.sid) { throw "the run has no SID for $($e.account), so it can't be found safely; delete it by hand" }
+    $sam = ($e.account -split '\\')[-1]
+    $dc = Get-CertPdcInstance -Lab $Lab
+    Invoke-CertGuest -Lab $Lab -Instance $dc -ArgumentList $e.sid, $sam -ScriptBlock {
+        param($Sid, $Sam)
+        Import-Module ActiveDirectory
+        $pdc = (Get-ADDomain).PDCEmulator
+        $u = @(Get-ADUser -LDAPFilter "(objectSid=$Sid)" -Server $pdc)[0]
+        if (-not $u) { return "$Sam already gone" }
+        if ($u.SamAccountName -ne $Sam -or $u.SamAccountName -notlike 'eng-*') { throw "SID $Sid is $($u.SamAccountName), not the engagement account $Sam; left alone" }
+        Remove-ADUser -Identity $u -Server $pdc -Confirm:$false
+        "$Sam deleted"
+    }
+}
+
+function Clear-CertRun {
+    # Ends a run that took no snapshot: nothing is rolled back. In order:
+    #   1. the module's cleanup.ps1 deletes what it built;
+    #   2. the engagement account is deleted (by its SID);
+    #   3. the assessor's access is undone (Undo-CertAssessorAccess);
+    #   4. MGMT and its Proxmox Notes are cleaned up, as after a revert;
+    #   5. every DC pulls replication, so all have the deletions.
+    # Steps 1-3 are each tried even if one before failed (so a failed cleanup
+    # still removes the domain admin account); if any of them fails, the run
+    # stays open, with the error in the timeline. Every step is safe to run
+    # again: end the run (menu 9) again once the cause is fixed. The ledger
+    # guard of a revert doesn't apply: nothing comes back.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Config, [Parameter(Mandatory)] $Lab, [Parameter(Mandatory)] $Run)
+    $failed = @()
+    Add-CertRunEvent -Config $Config -Run $Run -Event 'cleaning up' -Detail 'no snapshot: deleting what the run made'
+
+    $mf = Join-Path $Run.module.path 'module.yaml'
+    try {
+        if (-not (Test-Path $mf)) { throw "module $($Run.module.id) isn't at $($Run.module.path) any more" }
+        $m = Read-CertYaml -Path $mf
+        $cleanupFile = Get-CertModuleCleanup $m
+        if (-not $cleanupFile) { throw "module $($Run.module.id) $($m.version) has no cleanup script" }
+        $ctx = New-CertRunContext -Config $Config -Lab $Lab -Run $Run -Manifest $m -ModulePath $Run.module.path
+        $out = Invoke-CertModuleScript -Path (Join-Path $Run.module.path $cleanupFile) -Context $ctx
+        Add-CertRunEvent -Config $Config -Run $Run -Event 'module cleaned up' -Detail ((@($out) | Where-Object { $null -ne $_ } | ForEach-Object { "$_" }) -join '; ')
+    } catch { $failed += 'module cleanup'; Add-CertRunEvent -Config $Config -Run $Run -Event 'module cleanup failed' -Detail $_.Exception.Message }
+
+    if ($Run.engagement -and $Run.engagement.account) {
+        try { Add-CertRunEvent -Config $Config -Run $Run -Event 'account deleted' -Detail (Remove-CertEngagementAccount -Lab $Lab -Run $Run) }
+        catch { $failed += 'engagement account'; Add-CertRunEvent -Config $Config -Run $Run -Event 'account delete failed' -Detail $_.Exception.Message }
+    }
+
+    try { Add-CertRunEvent -Config $Config -Run $Run -Event 'assessor access undone' -Detail (Undo-CertAssessorAccess -Lab $Lab -Run $Run) }
+    catch { $failed += 'assessor access'; Add-CertRunEvent -Config $Config -Run $Run -Event 'assessor access undo failed' -Detail $_.Exception.Message }
+
+    if ($failed) {
+        throw "Run $($Run.id) is still open: $($failed -join ', ') failed (the timeline says why). Fix that, then end the run (menu 9) again; every step is safe to repeat."
+    }
+
+    if ($Run.engagement -and $Run.engagement.account) {
+        $c = try { Clear-CertMgmtEngagement -Config $Config -Lab $Lab -Run $Run } catch { "couldn't clean up: $($_.Exception.Message)" }
+        Add-CertRunEvent -Config $Config -Run $Run -Event 'MGMT cleaned up' -Detail $c
+    }
+    $n = try { Clear-CertEngagementNote -Lab $Lab -Run $Run } catch { Write-Warning "Couldn't remove the engagement account from MGMT's Proxmox Notes: $($_.Exception.Message)"; "couldn't: $($_.Exception.Message)" }
+    if ($n) { Add-CertRunEvent -Config $Config -Run $Run -Event 'notes cleared' -Detail $n }
+    if (@(Get-CertActiveInstances -Lab $Lab -Role 'DC').Count -gt 1) {
+        $s = try { Sync-CertDcReplication -Lab $Lab } catch { Write-Warning "Replication sync: $($_.Exception.Message)"; "failed: $($_.Exception.Message)" }
+        Add-CertRunEvent -Config $Config -Run $Run -Event 'replication' -Detail $s
+    }
+    $Run.state = 'Reverted'
+    Add-CertRunEvent -Config $Config -Run $Run -Event 'cleaned up' -Detail 'run ended without a snapshot; nothing rolled back'
+    Remove-Item (Get-CertLockPath -Config $Config) -Force -ErrorAction SilentlyContinue
     $Run
 }
 

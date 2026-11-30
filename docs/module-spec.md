@@ -11,6 +11,7 @@ modules/<id>/
   briefing.md     what the impacted owner tells the fixer
   solution.md     what was done, what a fixer should find, a reference fix
   options.ps1     optional: checks the module's options together (runs on MGMT, no lab access)
+  cleanup.ps1     optional, fixtures only: deletes what break.ps1 built, for a run without a snapshot
 ```
 
 Most modules are **scenarios**: they break something for a fixer to repair.
@@ -56,6 +57,7 @@ expected_failures: [LAPS-002]   # lab validation IDs the break should trip
 break: break.ps1
 verify: verify.ps1              # optional, but a module needs expected_failures, verify, or both
 solution: solution.md
+cleanup: cleanup.ps1            # optional, fixtures only: the owner may run it without a snapshot (see Fixtures)
 
 options:                        # optional: settings asked for before the snapshot
   - name: total                 # lower case, digits, underscores
@@ -136,7 +138,9 @@ Check the **outcome**, not the method: "every FSMO role is on a live DC", not
    add one or call the Proxmox API themselves.
 2. **Break only after the snapshot, and only the set.** CERT calls
    `break.ps1` after the snapshot. Don't touch MGMT: it isn't in the snapshot,
-   so nothing would undo the change.
+   so nothing would undo the change. A fixture with `cleanup` may run with no
+   snapshot at all, so everything it creates must be something
+   `cleanup.ps1` can find and delete: flag it (see Fixtures).
 3. **Code inside `-ScriptBlock` runs in Windows PowerShell 5.1** on the guest.
    No `??`, no ternaries, no `ForEach-Object -Parallel`. Pass values in with
    `-ArgumentList`; variables from the outer script aren't there. Give
@@ -151,21 +155,34 @@ Check the **outcome**, not the method: "every FSMO role is on a live DC", not
    `admin-passwords-changed` does.
 5. **No secrets in the repo, the module state or the output.** Passwords a
    break sets are random and thrown away. The revert brings the real ones back.
+   A flag (below) is a marker, never a secret.
 6. **Name things the lab already uses.** Read names, OUs and domains from
    `$Context.Lab.Inventory`, never a site's literal values. Modules are public
    and run on every site.
 7. **Be idempotent where you can.** An owner may run the same module from the
-   same snapshot many times.
+   same snapshot many times. `cleanup.ps1` must be idempotent: when a run
+   without a snapshot ends, a failed step leaves the run open, and ending it
+   again runs every step again.
 
 ## Options
 
 A module that needs settings lists them under `options:`. The menu asks for
-each one with `prompt`, shows the default (Enter takes it), and asks again
-for anything that isn't valid (not a number, out of range). Then it runs
-`options_check`, and asks again if that returns errors. It prints the
-summary, and only then asks "Snapshot the lab ...?", so nothing changes
-before the owner has seen it. Options with `prompt: false` aren't asked for
-and keep their default unless given from a script.
+each one with `prompt`, and asks again for anything that isn't valid (not a
+number, out of range). The prompts follow CERT's standard
+([CONTRIBUTING.md](../CONTRIBUTING.md#prompts)):
+- an `int` or `string` option shows its default in `[...]`: Enter takes it,
+  or the owner types a value;
+- a `bool` option is a yes/no prompt, `[y/n/q]`, with no default: the owner
+  must type y or n;
+- `q` at any option goes back to the main menu, with nothing started. So a
+  `string` option can't take the value `q`.
+
+Then it runs `options_check`, and asks again if that returns errors. It
+prints the summary, and only then asks "Snapshot the lab and break it?" (a
+fixture with `cleanup`: "Take a snapshot first?", then "Snapshot the lab and
+build the fixture?" or "Build the fixture without a snapshot?"), so nothing
+changes before the owner has seen it. Options with `prompt: false` aren't
+asked for and keep their default unless given from a script.
 
 From a script, `Start-CertRun -Config $c -Lab $l -Module $m -Options @{ total = 200; seed = 7 }`.
 Options left out take their default. Invalid ones (or a name the module
@@ -203,6 +220,37 @@ engagement account and revert, with these differences:
   a fixture.
 - A fixture can't run blind, and surprise runs never pick one.
 - `solution.md` is the answer key: what was built and how to see it.
+- **A run without a snapshot** (`cleanup: cleanup.ps1`). A fixture that
+  only creates throw-away objects doesn't need the lab rolled back. With
+  `cleanup`, the owner chooses when starting it: a snapshot (ended by the
+  revert, as above), or none (`Start-CertRun -NoSnapshot`). Without one:
+  - Pre-flight skips the storage, RAM and `max_sets` checks; the rest
+    (lab validation included) is the same. The run id and the lock are the
+    same, so the lab's pipeline still sees an open run. The run record has
+    `revert: cleanup` and no `snapshot`.
+  - Ending the run (*Clean up and end the run*) rolls nothing back. CERT
+    runs `cleanup.ps1` with the same `$Context` as `verify.ps1`, deletes the
+    engagement account (by its SID), undoes the assessor's access from what
+    it recorded opening it, cleans up MGMT and its Proxmox Notes, and has
+    every DC pull replication. If `cleanup.ps1`, the account or the access
+    fails, the run stays open with the error in the timeline; end it again
+    once the cause is fixed.
+  - `cleanup` is allowed only with `kind: fixture` and `destructive: false`,
+    and the file must be there. A scenario always runs from a snapshot: its
+    break changes real things (passwords, records, policies) that only the
+    revert brings back.
+  - **Flag everything you create**, with an attribute no lab or CERT code
+    uses, and the run id. `password-pool` sets `adminDescription` to
+    `CERT password-pool <run id>` on every user, group and PSO, and on the
+    pool OU when it made it. Flag in both modes: it costs nothing, and a
+    later run without a snapshot can then clear what an interrupted one left.
+  - **`cleanup.ps1` deletes only flagged objects**, and only where the
+    module puts them (its OU, its name prefix), never by group membership,
+    never recursively. It matches the flag's prefix, not the run id, so it
+    also clears what an earlier run left behind. It returns a line or two
+    for the timeline.
+  - What a revert would hide stays: tombstones (or Recycle Bin objects),
+    event logs, used RIDs. Say so in `solution.md`.
 - Files the module writes to the run folder (`Get-CertRunsPath`, then the run
   id) are listed in the report. Like everything there, they're readable only
   by the account running CERT. No secrets in them (rule 5).

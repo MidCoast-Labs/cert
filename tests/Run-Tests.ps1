@@ -288,6 +288,48 @@ Assert 'a range error is reported before options_check runs' { $e = @((Get-CertM
 Assert-Throws 'Start-CertRun refuses invalid options before anything else' { Start-CertRun -Config $config -Lab $L -Module $pool -Options @{ total = 9999 } } "*options aren't valid, so nothing was done*"
 Assert-Throws 'Start-CertRun refuses a blind fixture' { Start-CertRun -Config $config -Lab $L -Module $pool -Blind } '*is a fixture*blind*'
 
+Write-Host 'Runs without a snapshot: the manifest'
+Assert 'password-pool may run without a snapshot (cleanup: cleanup.ps1)' { (Get-CertModuleCleanup $pool.Manifest) -eq 'cleanup.ps1' -and (Test-Path (Join-Path $pool.Path 'cleanup.ps1')) }
+Assert 'a module without cleanup has none' { $null -eq (Get-CertModuleCleanup $gpo.Manifest) }
+$cleanScen = Join-Path $tmp 'clean/clean-scenario'
+New-Item -ItemType Directory -Path $cleanScen -Force | Out-Null
+Copy-Item (Join-Path $certRoot 'modules/gpo-deleted/*') $cleanScen
+Set-Content (Join-Path $cleanScen 'module.yaml') ((Get-Content (Join-Path $certRoot 'modules/gpo-deleted/module.yaml') -Raw).Replace('id: gpo-deleted', 'id: clean-scenario') + "`ncleanup: cleanup.ps1`n")
+$cs = @(Test-CertManifest -Manifest (Read-CertYaml (Join-Path $cleanScen 'module.yaml')) -Folder $cleanScen)
+Assert 'cleanup on a scenario is refused' { @($cs -like 'cleanup is for a fixture only*').Count -eq 1 }
+Assert 'a missing cleanup.ps1 is refused' { @($cs -like "cleanup file 'cleanup.ps1' is missing").Count -eq 1 }
+$cleanFix = Join-Path $tmp 'clean2/password-pool'
+New-Item -ItemType Directory -Path $cleanFix -Force | Out-Null
+Copy-Item (Join-Path $certRoot 'modules/password-pool/*') $cleanFix
+Assert 'the copy is valid as it is' { @(Test-CertManifest -Manifest (Read-CertYaml (Join-Path $cleanFix 'module.yaml')) -Folder $cleanFix).Count -eq 0 }
+Set-Content (Join-Path $cleanFix 'module.yaml') ((Get-Content (Join-Path $cleanFix 'module.yaml') -Raw).Replace('destructive: false', 'destructive: true'))
+Assert 'cleanup with destructive: true is refused' { @(Test-CertManifest -Manifest (Read-CertYaml (Join-Path $cleanFix 'module.yaml')) -Folder $cleanFix) -like 'cleanup needs destructive: false*' }
+Set-Content (Join-Path $cleanFix 'module.yaml') ((Get-Content (Join-Path $cleanFix 'module.yaml') -Raw).Replace('destructive: true', 'destructive: false').Replace('cleanup: cleanup.ps1', 'cleanup: ../cleanup.ps1'))
+Assert 'cleanup must be a file in the module folder' { @(Test-CertManifest -Manifest (Read-CertYaml (Join-Path $cleanFix 'module.yaml')) -Folder $cleanFix) -like "cleanup '../cleanup.ps1': a file name*" }
+Set-Content (Join-Path $cleanFix 'module.yaml') ((Get-Content (Join-Path $cleanFix 'module.yaml') -Raw).Replace('cleanup: ../cleanup.ps1', 'cleanup: cleanup.ps1'))
+Set-Content (Join-Path $cleanFix 'cleanup.ps1') 'param($Context) if ('
+Assert 'a cleanup.ps1 that does not parse is a problem' { @(Test-CertManifest -Manifest (Read-CertYaml (Join-Path $cleanFix 'module.yaml')) -Folder $cleanFix) -like 'cleanup.ps1: line*' }
+Assert-Throws 'Start-CertRun -NoSnapshot refuses a module without cleanup, before anything else' { Start-CertRun -Config $config -Lab $L -Module $gpo -NoSnapshot } '*has no cleanup script, so it can only run from a snapshot: nothing was done*'
+Assert 'and leaves no lock' { -not (Test-Path $config.lock_path) }
+Assert 'the summary says how the run can end, and names the flag' { @($pp.Summary -like "*adminDescription 'CERT password-pool <run id>'*").Count -eq 1 -and @($pp.Summary -like 'Ending:*without one, CERT deletes every flagged object*').Count -eq 1 }
+
+Write-Host 'Yes/no answers (the prompt standard)'
+foreach ($c in @(@('y', 'yes'), @('Y', 'yes'), @('yes', 'yes'), @('YES', 'yes'), @(' n ', 'no'), @('no', 'no'), @('q', 'back'), @('Q', 'back'))) {
+    Assert "answer '$($c[0])' is $($c[1])" { (ConvertFrom-CertAnswer $c[0]) -eq $c[1] }.GetNewClosure()
+}
+foreach ($t in '', '   ', 'x', 'ye', 'quit', 'nope', 'y n') {
+    Assert "answer '$t' is no answer: ask again" { $null -eq (ConvertFrom-CertAnswer $t) }.GetNewClosure()
+}
+Assert 'no input at all is no answer' { $null -eq (ConvertFrom-CertAnswer $null) }
+$panel = Get-Content (Join-Path $certRoot 'Start-Cert.ps1') -Raw
+$tk = $null; $pe = $null; $null = [Management.Automation.Language.Parser]::ParseInput($panel, [ref] $tk, [ref] $pe)
+Assert 'Start-Cert.ps1 parses' { @($pe).Count -eq 0 }
+Assert 'the panel has one standard: no Confirm-Cert, no [y/N]' { $panel -notmatch 'Confirm-Cert' -and $panel -notmatch '\[y/N\]' -and $panel -match 'function Read-CertAnswer' }
+Assert 'every Read-CertAnswer is kept and compared, never used as a bool' {
+    $calls = @([regex]::Matches($panel, '(?m)^.*\bRead-CertAnswer\b.*$') | ForEach-Object Value | Where-Object { $_ -notmatch 'function Read-CertAnswer' })
+    $calls.Count -ge 13 -and -not @($calls | Where-Object { $_ -notmatch '^\s*\$a = Read-CertAnswer' })
+}
+
 . (Join-Path $certRoot 'modules/password-pool/pool.ps1')
 $plan50 = New-PoolPlan -Options $pp.Options -Seed 7
 $byState = @{}; foreach ($u in $plan50.Users) { $byState[$u.State] = 1 + [int] $byState[$u.State] }
@@ -406,6 +448,11 @@ Save-CertRun -Config $config -Run $openRun
 $lockJson = Get-Content $config.lock_path -Raw | ConvertFrom-Json
 Assert 'the lock is JSON the lab can read' { $lockJson.run -eq $snapName -and $lockJson.snapshot -eq $snapName -and $lockJson.started }
 Assert 'a blind run''s lock hides the scenario' { $lockJson.scenario -eq '(blind run)' }
+$noSnapRun = [pscustomobject]@{ id = 'CERT-261130-0400-09'; state = 'Built'; blind = $false; owner = 'tester'; created_utc = '2026-11-30T04:00:00Z'; module = [pscustomobject]@{ id = 'password-pool' }; revert = 'cleanup'; snapshot = $null }
+& $cert { param($c, $r) Write-CertLock -Config $c -Run $r } $config $noSnapRun
+$lockJson = Get-Content $config.lock_path -Raw | ConvertFrom-Json
+Assert 'a run without a snapshot still writes the lock, with no snapshot' { $lockJson.run -eq 'CERT-261130-0400-09' -and $null -eq $lockJson.snapshot -and $lockJson.scenario -eq 'password-pool' }
+& $cert { param($c, $r) Write-CertLock -Config $c -Run $r } $config $openRun
 Assert 'the open run is found from the JSON lock' { (Get-CertActiveRun -Config $config).id -eq $snapName }
 Set-Content -Path $config.lock_path -Value $snapName
 Assert 'and from a 0.1 plain lock' { (Get-CertActiveRun -Config $config).id -eq $snapName }
@@ -548,6 +595,11 @@ $L3 = Get-CertLab -Config $config
 $L3.Instances = @($L3.Instances | Where-Object name -ne 'DC-261101-01')
 $pf = Test-CertPreflight -Config $config -Lab $L3 -Module $m -SkipBaseline
 Assert 'refuses a module whose roles are missing' { -not $pf.Ok -and @($pf.Errors -like '*needs 2 active DC*').Count -eq 1 }
+$cfgFull = Merge-CertObject -Base $config -Overlay ([pscustomobject]@{ snapshot = [pscustomobject]@{ max_sets = 0 } })
+$pf = Test-CertPreflight -Config $cfgFull -Lab $L -SkipBaseline
+Assert 'with a snapshot, max_sets counts' { -not $pf.Ok -and @($pf.Errors -like '*snapshot sets already exist*').Count -eq 1 }
+$pf = Test-CertPreflight -Config $cfgFull -Lab $L -SkipBaseline -NoSnapshot
+Assert 'without one, max_sets, storage and RAM are not checked; the set is still collected' { $pf.Ok -and -not @($pf.Warnings -like '*RAM is included*') -and @($pf.Vms).Count -eq 3 }
 
 Write-Host 'Run records and reports'
 $run = [pscustomobject]@{
@@ -595,6 +647,87 @@ Set-Content (Join-Path (Get-CertRunsPath -Config $config) "$($fixRun.id)/passwor
 $frep = Get-Content (Write-CertReport -Config $config -Run $fixRun) -Raw
 Assert 'fixture report: no time to repair; a Fixture section with the last read-back and the file' { $frep -notmatch 'Time to repair' -and $frep -match '## Fixture' -and $frep -match '\| locked-out \| warning \| planned 5, actual 4 \|' -and $frep -match 'password-pool\.csv' -and $frep -match '\| Options \| total=13 \|' -and $frep -notmatch 'Last repair check' }
 Assert 'a scenario report is unchanged: no Fixture section' { (Get-Content (Write-CertReport -Config $config -Run $run) -Raw) -notmatch '## Fixture' }
+
+Write-Host 'Ending a run without a snapshot (fake guests and Proxmox)'
+Assert 'a run record from before 0.6 (no revert) is rolled back' { (Get-CertRunRevert ([pscustomobject]@{ id = 'x' })) -eq 'snapshot' -and (Get-CertRunRevert ([pscustomobject]@{ revert = 'snapshot' })) -eq 'snapshot' -and (Get-CertRunRevert ([pscustomobject]@{ revert = 'cleanup' })) -eq 'cleanup' }
+$cleanMod = Join-Path $tmp 'cleanmods/clean-fix'
+New-Item -ItemType Directory -Path $cleanMod -Force | Out-Null
+Set-Content (Join-Path $cleanMod 'module.yaml') "id: clean-fix`nversion: 1.0.0`nkind: fixture`ntargets:`n  - name: dc`n    select: pdc`ncleanup: cleanup.ps1`nsolution: solution.md`n"
+Set-Content (Join-Path $cleanMod 'solution.md') '**What was built:** nothing real.'
+Set-Content (Join-Path $cleanMod 'cleanup.ps1') @'
+param($Context)
+if ($Context.Options.fail) { throw 'the PDC said no' }
+"deleted the pool on $($Context.Targets.dc.name)"
+'@
+& $cert {
+    $script:GuestLog = [Collections.Generic.List[string]]::new()
+    function script:Invoke-CertGuest {
+        param($Lab, $Instance, [scriptblock] $ScriptBlock, [object[]] $ArgumentList = @(), [int] $TimeoutSeconds)
+        $t = $ScriptBlock.ToString()
+        $n = $Instance.name
+        if ($t -match 'New-NetFirewallRule') { $script:GuestLog.Add("open:$n"); return [pscustomobject]@{ Done = 'winrm-https, winrm-http, rdp'; Rules = @('CERT-Assessor-WinRM-HTTPS', 'CERT-Assessor-RDP'); Listener = ($n -eq 'DC-261101-00'); RdpChanged = $true; DenyBefore = 1 } }
+        if ($t -match 'objectSid') { $script:GuestLog.Add("delete:${n}:$($ArgumentList[0]):$($ArgumentList[1])"); return "$($ArgumentList[1]) deleted" }
+        if ($t -match 'Remove-NetFirewallRule') { $script:GuestLog.Add("undo:${n}:$(@($ArgumentList[0]) -join '+'):$($ArgumentList[1]):$($ArgumentList[2]):$($ArgumentList[3])"); return 'undone' }
+        if ($t -match 'quser') { $script:GuestLog.Add("mgmt:$n"); return 'nothing left on MGMT' }
+        if ($t -match 'Get-ADReplicationPartnerMetadata') { $script:GuestLog.Add("sync:$n"); return [pscustomobject]@{ Ok = 3; Bad = @(); Left = @() } }
+        throw "fake guest: unexpected script on $n"
+    }
+}
+$dcs2 = @($L.Instances | Where-Object role -eq 'DC')
+$accRun = [pscustomobject]@{ id = 'CERT-261130-0400-01'; assessor_access = @(); updated_utc = $null }
+$accOut = Enable-CertAssessorAccess -Config $config -Lab $L -Run $accRun -Members $dcs2
+Assert 'opening access records, per machine, what it changed' { $accOut -like 'DC-261101-00: winrm-https, winrm-http, rdp; DC-261101-01:*' -and @($accRun.assessor_access).Count -eq 2 -and (@($accRun.assessor_access[0].rules) -join ',') -eq 'CERT-Assessor-WinRM-HTTPS,CERT-Assessor-RDP' -and $accRun.assessor_access[0].listener -and -not $accRun.assessor_access[1].listener -and $accRun.assessor_access[0].rdp_changed -and $accRun.assessor_access[0].deny_ts_before -eq 1 }
+Assert 'and saves it as it goes' { @((Get-CertRun -Config $config -Id 'CERT-261130-0400-01').assessor_access).Count -eq 2 }
+
+function New-CleanupRun([string] $Id, [bool] $Fail) {
+    [pscustomobject]@{
+        id = $Id; cert = '0.6.0'; state = 'Built'; blind = $false; owner = 'tester'; created_utc = '2026-11-30T04:00:00Z'; updated_utc = $null
+        module = [pscustomobject]@{ key = 'test/clean-fix'; id = 'clean-fix'; version = '1.0.0'; name = 'Clean fixture'; source = 'test'; path = $cleanMod; kind = 'fixture' }
+        options = [pscustomobject]@{ fail = $Fail }
+        lab = [pscustomobject]@{ site = 's'; release = 'r'; version = '1.6'; ledger_hash = 'changed-since' }
+        set = @([pscustomobject]@{ name = 'DC-261101-00'; role = 'DC'; vmid = 100; node = 'pve01' })
+        targets = [pscustomobject]@{ dc = @('DC-261101-00') }; assessor = $null
+        revert = 'cleanup'; snapshot = $null; baseline = @()
+        engagement = [pscustomobject]@{ access = 'domain-admin'; account = 'LAB\eng-2611300400' + $Id.Substring($Id.Length - 2); upn = 'x@y'; password = 'p'; sid = 'S-1-5-21-1-2-3-4001'; mgmt_rdp_granted = $false }
+        assessor_access = @([pscustomobject]@{ name = 'DC-261101-01'; rules = @('CERT-Assessor-RDP', 'CERT-Assessor-ICMP'); listener = $true; rdp_changed = $true; deny_ts_before = 1 })
+        expected = @(); checks = @(); timeline = @(); notes = @()
+    }
+}
+$cr = New-CleanupRun 'CERT-261130-0400-02' $false
+Save-CertRun -Config $config -Run $cr
+& $cert { param($c, $r) Write-CertLock -Config $c -Run $r } $config $cr
+& $cert { $script:PveCalls.Clear(); $script:GuestLog.Clear() }
+$null = Restore-CertRun -Config $config -Lab $L -Run $cr 6>$null 3>$null
+$ev = @($cr.timeline | ForEach-Object event)
+$glog = @(& $cert { $script:GuestLog })
+Assert 'ended: Reverted, a cleaned up event, the lock gone' { $cr.state -eq 'Reverted' -and $ev[-1] -eq 'cleaned up' -and -not (Test-Path $config.lock_path) }
+Assert 'the ledger guard does not apply: nothing is rolled back' { $cr.lab.ledger_hash -ne $L.LedgerHash -and $cr.state -eq 'Reverted' }
+Assert 'nothing rolled back, stopped or snapshotted on Proxmox' { -not @(& $cert { $script:PveCalls } | Where-Object { $_ -match 'rollback|/status/|/snapshot' }) }
+Assert 'the module''s cleanup ran first, with the run''s targets' { $ev.IndexOf('module cleaned up') -eq 1 -and @($cr.timeline | Where-Object event -eq 'module cleaned up')[0].detail -eq 'deleted the pool on DC-261101-00' }
+Assert 'then the engagement account, by its SID, on the PDC' { $glog[0] -eq 'delete:DC-261101-00:S-1-5-21-1-2-3-4001:eng-261130040002' -and $ev.IndexOf('account deleted') -gt $ev.IndexOf('module cleaned up') }
+Assert 'then the assessor''s access, as recorded' { $glog[1] -eq 'undo:DC-261101-01:CERT-Assessor-RDP+CERT-Assessor-ICMP:True:True:1' -and $ev.IndexOf('assessor access undone') -gt $ev.IndexOf('account deleted') }
+Assert 'then MGMT, the Notes and replication, as after a revert' { $glog -contains 'mgmt:MGMT-261102-00' -and $glog[-1] -eq 'sync:DC-261101-01' -and $ev -contains 'MGMT cleaned up' -and $ev -contains 'replication' }
+Assert 'no SYSVOL repair or clock sync: nothing was rolled back' { $ev -notcontains 'SYSVOL' -and $ev -notcontains 'reverting' }
+$crep = Get-Content (Write-CertReport -Config $config -Run $cr) -Raw
+Assert 'the report says there was no snapshot' { $crep -match 'No snapshot: the run ends by deleting what it made' -and $crep -notmatch 'Snapshot set' }
+Assert-Throws 'a run already ended is not ended twice' { Restore-CertRun -Config $config -Lab $L -Run $cr } '*already reverted*'
+
+$cf = New-CleanupRun 'CERT-261130-0400-03' $true
+Save-CertRun -Config $config -Run $cf
+& $cert { param($c, $r) Write-CertLock -Config $c -Run $r } $config $cf
+& $cert { $script:GuestLog.Clear() }
+Assert-Throws 'a failed cleanup leaves the run open, and says so' { Restore-CertRun -Config $config -Lab $L -Run $cf 6>$null 3>$null } '*is still open: module cleanup failed*menu 9*'
+$glog = @(& $cert { $script:GuestLog })
+Assert 'the run is still open: not Reverted, the lock still there, the error in the timeline' { $cf.state -eq 'Built' -and (Get-CertActiveRun -Config $config).id -eq 'CERT-261130-0400-03' -and @($cf.timeline | Where-Object { $_.event -eq 'module cleanup failed' -and $_.detail -eq 'the PDC said no' }).Count -eq 1 }
+Assert 'the domain admin account and the access are still removed' { ($glog -like 'delete:*').Count -eq 1 -and ($glog -like 'undo:*').Count -eq 1 -and $glog -notcontains 'mgmt:MGMT-261102-00' }
+$cf.options = [pscustomobject]@{ fail = $false }
+$null = Restore-CertRun -Config $config -Lab $L -Run $cf 6>$null 3>$null
+Assert 'once the cause is fixed, ending it again works' { $cf.state -eq 'Reverted' -and -not (Test-Path $config.lock_path) }
+
+& $cert { $script:GuestLog.Clear() }
+$gone = [pscustomobject]@{ assessor_access = @([pscustomobject]@{ name = 'DC-260101-09'; rules = @('CERT-Assessor-RDP') }, [pscustomobject]@{ name = 'DC-261101-01'; rules = @('CERT-Assessor-ICMP'); listener = $false; rdp_changed = $false; deny_ts_before = $null }) }
+Assert-Throws 'undoing access tries every machine, and names the one it could not' { Undo-CertAssessorAccess -Lab $L -Run $gone } "*DC-260101-09 isn't in the ledger any more (rules left: CERT-Assessor-RDP) (done: DC-261101-01: undone)*"
+Assert 'a run record with nothing recorded has nothing to undo' { (Undo-CertAssessorAccess -Lab $L -Run ([pscustomobject]@{ id = 'old' })) -eq 'nothing recorded to undo' }
 
 Write-Host 'Odds and ends'
 $pw = 1..20 | ForEach-Object { New-CertPassword }

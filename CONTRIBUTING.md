@@ -18,3 +18,26 @@ for new behaviour.
 
 Every module is reviewed as code that runs as a domain administrator: no
 network calls outside the lab, no deleting VMs or disks, no secrets.
+
+## Prompts
+
+One standard for every prompt in the CERT menu (`Start-Cert.ps1`), for new
+prompts too:
+
+- **A yes/no question** uses `Read-CertAnswer`. It shows `[y/n/q]` and has no
+  default: Enter, or anything but `y`, `yes`, `n`, `no` and `q`, asks again
+  (`ConvertFrom-CertAnswer` decides, and is tested). It returns `'yes'`,
+  `'no'` or `'back'`. Compare the answer with `'yes'` explicitly: `'no'` and
+  `'back'` are both true as strings.
+- **`q` means "back to the previous menu"**, with nothing done. Where `n` is
+  a real answer (keep the snapshot set, take no snapshot), `q` is not the
+  same as `n`. A caller that goes back returns `'reload'`, so the menu comes
+  straight back without the "Enter to continue" pause.
+- **A number or text prompt** shows its default in `[...]`: Enter takes it,
+  or the owner types a value. `q` goes back here too, so a text option can't
+  take the value `q`. A yes/no module option (`type: bool`) is a yes/no
+  question: no default.
+- **A numbered list** (pick a module, a snapshot set, a run) takes `q` as
+  back, as well as Enter.
+- Free text (a note, the fixer's name, the cause) and the "Enter to
+  continue" pause ask for no choice, so they're not yes/no prompts.

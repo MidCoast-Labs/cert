@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.6.0 (Nov 2026): password-pool without a snapshot; one prompt standard
+
+- **A fixture can run without a snapshot**
+  ([cert#4](https://github.com/MidCoast-Labs/cert/issues/4)). A new optional
+  manifest field, `cleanup: cleanup.ps1`, says a module can be cleaned up
+  instead of rolled back. It's allowed only with `kind: fixture` and
+  `destructive: false`, and the file must be there. For such a module,
+  **Start a scenario** asks *Take a snapshot first?*:
+  - `y`: *Snapshot the lab and build the fixture?*, then everything as
+    before, ended by the revert.
+  - `n`: *Build the fixture without a snapshot?*, then
+    `Start-CertRun -NoSnapshot`. Pre-flight skips the storage, RAM and
+    `max_sets` checks; lab validation, the run id and the lock are as
+    before. The run record has `revert: cleanup` and no `snapshot`, and the
+    timeline says `no snapshot`.
+  - Fixture menu item 9 becomes **Clean up and end the run**, with one
+    question (*Delete the fixture's objects and the tool account, and end
+    the run?*). It rolls nothing back: it runs the module's `cleanup.ps1`,
+    deletes the engagement account by its SID, undoes the assessor's access,
+    cleans up MGMT and its Proxmox Notes, has every DC pull replication,
+    then sets the run to `Reverted` (`cleaned up` in the timeline) and
+    removes the lock. If the module's cleanup, the account or the access
+    fails, the run stays open with the error in the timeline (the other two
+    are still tried); every step is safe to run again.
+  - `Start-CertRun -NoSnapshot` refuses a module without `cleanup` before
+    doing anything. Scenarios always take a snapshot.
+- **The assessor's access is recorded.** Opening it now records, per
+  machine, the firewall rules it added (a rule already there isn't counted),
+  whether it made the WinRM HTTP listener, and `fDenyTSConnections` as it
+  was (`assessor_access` in the run record). `Undo-CertAssessorAccess` puts
+  them back; a revert still undoes them by itself.
+- **password-pool 1.1.0** (needs CERT 0.6): has `cleanup: cleanup.ps1`, so
+  the owner chooses a snapshot or not each time.
+  - Everything it creates is flagged with `adminDescription` =
+    `CERT password-pool <run id>`: users, pool groups, PSOs, and the pool OU
+    when the build makes it (an OU that was there already isn't flagged).
+    Reused pool users are re-flagged. The flag is set in both modes.
+  - A pool user is now a flagged user in the pool OU. One without the flag
+    is left alone, with a warning, and a planned name it holds gets a number,
+    like a name taken outside the pool.
+  - `cleanup.ps1` (new), on the PDC emulator: deletes only flagged objects,
+    users in the pool OU, then pool-prefixed PSOs, then groups in the pool
+    OU, then the OU if it's flagged and empty. It matches the flag, not the
+    run id, so it also clears what an interrupted earlier run left; nothing
+    is deleted recursively.
+  - The options summary says how the run can end and names the flag;
+    `solution.md` describes both endings and what a cleanup leaves behind
+    (tombstones, logon and lockout events, used RIDs).
+- **One prompt standard for the whole CERT menu.** Every yes/no question
+  shows `[y/n/q]` and has no default: Enter or a typo asks again
+  (`Answer y, n or q (q goes back).`). `q` goes back to the previous menu
+  with nothing done, and without the "Enter to continue" pause. `Confirm-Cert`
+  (`[y/N]`, where Enter, a typo and `q` all meant no) is gone; every prompt
+  uses `Read-CertAnswer`, and `ConvertFrom-CertAnswer` (exported, tested)
+  reads the answer.
+  - Menu item 9: `q` at either question goes back to the run menu; the
+    second question isn't asked.
+  - *Update modules*: `q` stops asking about the sources still left.
+  - A `bool` module option is a yes/no question (`[y/n/q]`, no default).
+    Number and text options still show their default, and Enter takes it.
+    `q` at any option goes back to the main menu.
+  - The numbered lists (pick a module, snapshot sets, past runs, highest
+    difficulty) take `q` as back, as well as Enter.
+  - The rule is in `CONTRIBUTING.md` (Prompts) and `docs/module-spec.md`.
+- Every module but `password-pool` is unchanged, and its `requires.cert` is
+  still met.
+
 ## 0.5.2 (Nov 2026): module list easier to scan
 
 - **List modules** and the picker in **Start a scenario**

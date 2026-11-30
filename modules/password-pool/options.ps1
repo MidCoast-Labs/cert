@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
     password-pool: checks the options together and writes the summary shown
-    before "Snapshot the lab and build the fixture?". Runs on MGMT, no lab access.
+    before the owner chooses how the run ends (a snapshot or not) and builds
+    the fixture. Runs on MGMT, no lab access.
 #>
 param([Parameter(Mandatory)] $Options, $Inventory)
 
@@ -30,5 +31,7 @@ $seed = if ($null -ne $Options.seed) { "seed $($Options.seed) (repeatable)" } el
         "Passwords: random per user, never written anywhere"
         "Seed:      $seed"
         'The Default Domain Policy is not changed. The report is password-pool.csv in the run folder.'
+        "Flag:      every object built has adminDescription '$PoolFlagPrefix <run id>'"
+        'Ending:    with a snapshot, the revert removes the pool; without one, CERT deletes every flagged object, the tool account and the assessor''s access'
     )
 }

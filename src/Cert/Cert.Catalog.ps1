@@ -100,6 +100,17 @@ function Test-CertManifest {
         if ($ids.Count) { $e.Add('a fixture has no expected_failures: nothing is broken') }
     }
     elseif ($ids.Count -eq 0 -and -not $m.verify) { $e.Add('expected_failures or verify: a break has to be visible to at least one of them') }
+    # cleanup: the module may run without a snapshot, and cleanup.ps1 deletes
+    # what it built. Only a fixture that removes nothing: a scenario, or a
+    # destructive module, needs the rollback to bring back what it changed.
+    $cleanup = Get-CertModuleCleanup $m
+    if ($cleanup) {
+        if ($cleanup -match '[\\/]|\.\.') { $e.Add("cleanup '$cleanup': a file name in the module folder, not a path") }
+        elseif ($cleanup -notmatch '\.ps1$') { $e.Add("'$cleanup' must be a .ps1 script") }
+        elseif (-not (Test-Path (Join-Path $Folder $cleanup))) { $e.Add("cleanup file '$cleanup' is missing") }
+        if ($kind -ne 'fixture') { $e.Add('cleanup is for a fixture only: a scenario always runs from a snapshot, and the revert undoes the break') }
+        if ($m.destructive -ne $false) { $e.Add('cleanup needs destructive: false: what a destructive module removes, only a snapshot brings back') }
+    }
     foreach ($x in Test-CertOptionManifest -Manifest $m -Folder $Folder) { $e.Add($x) }
     foreach ($id in $ids) {
         if ($id -notmatch '^[A-Z]+-\d{3}$') { $e.Add("expected_failures '$id': a validation ID like REPL-001") }
@@ -108,7 +119,7 @@ function Test-CertManifest {
 
     # Scripts must parse (PowerShell 7 parser; guest script blocks inside are 5.1 code).
     $check = if ($m.PSObject.Properties['options_check']) { $m.options_check } else { $null }
-    foreach ($f in @($m.break, $m.verify, $check) | Where-Object { $_ -and $_ -notmatch '[\\/]|\.\.' }) {
+    foreach ($f in @($m.break, $m.verify, $check, $cleanup) | Where-Object { $_ -and $_ -notmatch '[\\/]|\.\.' }) {
         $p = Join-Path $Folder $f
         if (Test-Path $p) {
             $tokens = $null; $errs = $null

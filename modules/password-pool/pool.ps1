@@ -21,6 +21,9 @@
 $PoolNormalDays = @(3, 30, 180)
 $PoolGroupPrefix = 'SG-LAB-PwPool'
 $PoolPsoPrefix = 'PSO-LAB-PwPool'
+# Every object the build creates has adminDescription "<this> <run id>";
+# cleanup.ps1 deletes only objects whose adminDescription starts with it.
+$PoolFlagPrefix = 'CERT password-pool'
 # Share of the users who can sign in (everyone but must-change) given one real
 # logon (dates option C). The rest never sign in.
 $PoolLogonPercent = 50
