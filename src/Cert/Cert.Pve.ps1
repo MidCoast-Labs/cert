@@ -92,7 +92,8 @@ function Get-CertLabTag {
 
 function Assert-CertLabVm {
     # Refuses to touch a VM that isn't this lab's (tag or pool), or whose name
-    # isn't the one the ledger has for that VMID.
+    # isn't the one the ledger has for that VMID: its hostname, or, from lab
+    # release LAB-261204-03 on, its display_name (<hostname>.<site slug>).
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Lab, [Parameter(Mandatory)] $Instance)
     $vm = Get-CertPveVm -Lab $Lab -VmId ([int] $Instance.vmid)
@@ -101,8 +102,9 @@ function Assert-CertLabVm {
     if (($vm.Tags -notcontains $tag) -and ($vm.Pool -ne $Lab.Inventory.proxmox.pool)) {
         throw "VM $($vm.VmId) isn't tagged $tag or in pool $($Lab.Inventory.proxmox.pool); not touching it."
     }
-    if ($vm.Name -and $vm.Name -ne $Instance.name) {
-        throw "VM $($vm.VmId) is named $($vm.Name) on Proxmox, but the ledger says $($Instance.name); not touching it."
+    $names = @($Instance.name, $Instance.display_name | Where-Object { $_ })
+    if ($vm.Name -and $names -notcontains $vm.Name) {
+        throw "VM $($vm.VmId) is named $($vm.Name) on Proxmox, but the ledger says $($names -join ' or '); not touching it."
     }
     $vm
 }
