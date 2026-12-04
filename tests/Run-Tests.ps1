@@ -392,7 +392,7 @@ Write-Host 'Snapshot and revert sequences (fake Proxmox)'
         param($Lab, $Method, $Path, $Body)
         $script:PveCalls.Add("$Method $Path")
         switch -Regex ("$Method $Path") {
-            '^GET /cluster/resources' { return @(100, 101, 121, 140 | ForEach-Object { [pscustomobject]@{ vmid = $_; node = 'pve01'; status = $(if ($script:PveState[$_] -eq 'stopped') { 'stopped' } else { 'running' }); name = @{ 100 = 'DC-261101-00'; 101 = 'DC-261101-01'; 121 = 'MGMT-261102-00'; 140 = 'W11-261103-00' }[$_]; tags = $script:FakeTag; pool = $script:FakePool; maxmem = 4GB } }) }
+            '^GET /cluster/resources' { return @(100, 101, 102, 121, 140 | ForEach-Object { [pscustomobject]@{ vmid = $_; node = 'pve01'; status = $(if ($script:PveState[$_] -eq 'stopped') { 'stopped' } else { 'running' }); name = @{ 100 = 'DC-261101-00'; 101 = 'DC-261101-01'; 102 = 'DC-261105-00.example-lab'; 121 = 'MGMT-261102-00'; 140 = 'W11-261103-00' }[$_]; tags = $script:FakeTag; pool = $script:FakePool; maxmem = 4GB } }) }
             '^GET /nodes/\w+/qemu/(\d+)/snapshot$' { return @($script:PveSnaps[[int] $Matches[1]] | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ name = $_; vmstate = 1; snaptime = 1762400000; description = 'ledger=0123456789ab' } }) }
             '^POST /nodes/\w+/qemu/(\d+)/snapshot$' { $script:PveSnaps[[int] $Matches[1]] = @($script:PveSnaps[[int] $Matches[1]]) + $Body.snapname; $script:SnapLink[[int] $Matches[1]] = $script:PveLink[[int] $Matches[1]]; return 'UPID:pve01:x' }
             '^GET /nodes/\w+/qemu/(\d+)/config$' { $l = if ($script:PveLink[[int] $Matches[1]] -eq 'down') { ',link_down=1' } else { '' }; return [pscustomobject]@{ net0 = "virtio=BC:24:11:00:00:01,bridge=vmbr2$l"; description = $script:PveDesc[[int] $Matches[1]] } }
@@ -413,6 +413,15 @@ Write-Host 'Snapshot and revert sequences (fake Proxmox)'
     }
 }
 $vms = foreach ($i in $members) { [pscustomobject]@{ Instance = $i; Vm = (Get-CertPveVm -Lab $L -VmId ([int] $i.vmid)) } }
+# Lab release LAB-261204-03 names new VMs <hostname>.<site slug> on Proxmox and
+# records that as display_name in the ledger; older VMs keep the hostname.
+$dotted = [pscustomobject]@{ name = 'DC-261105-00'; display_name = 'DC-261105-00.example-lab'; role = 'DC'; vmid = 102; state = 'active' }
+Assert 'a VM named <hostname>.<site slug>, as the ledger records it, is accepted' { (& $cert { param($l, $i) Assert-CertLabVm -Lab $l -Instance $i } $L $dotted).VmId -eq 102 }
+Assert 'a VM named its hostname (no display_name in the ledger) is accepted' { (& $cert { param($l, $i) Assert-CertLabVm -Lab $l -Instance $i } $L $members[0]).VmId -eq 100 }
+$otherSuffix = [pscustomobject]@{ name = 'DC-261105-00'; display_name = 'DC-261105-00.other-lab'; role = 'DC'; vmid = 102; state = 'active' }
+Assert-Throws 'a VM whose suffix differs from the ledger''s display_name is refused' { & $cert { param($l, $i) Assert-CertLabVm -Lab $l -Instance $i } $L $otherSuffix } '*named DC-261105-00.example-lab on Proxmox*not touching it*'
+$noDisplay = [pscustomobject]@{ name = 'DC-261105-00'; role = 'DC'; vmid = 102; state = 'active' }
+Assert-Throws 'a dotted VM name the ledger doesn''t record is refused' { & $cert { param($l, $i) Assert-CertLabVm -Lab $l -Instance $i } $L $noDisplay } '*named DC-261105-00.example-lab on Proxmox, but the ledger says DC-261105-00;*'
 $snapName = New-CertSnapshotName -Lab $L -Vms @($vms.Vm)
 Assert 'snapshot names: CERT-YYMMDD-HHMM-NN' { $snapName -match '^CERT-\d{6}-\d{4}-00$' }
 New-CertSnapshotSet -Config $config -Lab $L -Vms $vms -Name $snapName -Purpose 'test' 6>$null

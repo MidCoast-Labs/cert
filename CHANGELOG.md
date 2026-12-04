@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.1 (Dec 2026): a lab VM named `<hostname>.<site slug>`
+
+- **CERT accepts a lab VM whose Proxmox name is its ledger `display_name`**
+  ([midcoast-labs#42](https://github.com/MidCoast-Labs/midcoast-labs/issues/42)).
+  From lab release LAB-261204-03, a new VM is named `<hostname>.<site slug>`
+  on Proxmox (e.g. `DC-261204-00.example-lab`), so labs sharing a cluster
+  can be told apart, and the ledger records that name as `display_name`.
+  Before every power, snapshot or revert action CERT checks that the VM with
+  that VMID carries the ledger's name; it now accepts the hostname or the
+  `display_name`, and still refuses anything else (another suffix, or a dotted
+  name the ledger doesn't record). An older CERT refuses the lab's new VMs, so
+  update CERT before, or together with, that lab release. VMs built before it
+  keep their hostname as their name and pass as before.
+
 ## 0.7.0 (Nov 2026): no clock in a run
 
 - **The clock is gone**
